@@ -1,0 +1,3652 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'sha256-/pioT0KQU/RJut2LVSmC4GqtSnvB8ypE7elz2PeMSEo='; script-src 'sha256-riRYiS49vGOTwXMb1pgwvmt7U4imFpuHr/MIDyT+94k='">
+<title>minposixfs</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 1em; font-family: serif; }
+  button { padding: 0.5em 0.8em; font: inherit; }
+  pre, label, input, code {
+    font-family: "Courier 10 Pitch", "Nimbus Mono PS", FreeMono, "Courier New", "serif-monospace", monospace;
+    font-size: 1rem;
+  }
+  pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  label { white-space: pre; }
+  #line { display: flex; }
+  #input { flex: 1; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: inherit; }
+  #ruler { position: absolute; visibility: hidden; white-space: pre; }
+
+  /* What ls uses for directories, symlinks and programs.  They're as different in how
+     light they are as they can be while still being easy to read. */
+  [data-color="01;34"] { color: light-dark(#00209f, #6a86ff); font-weight: bold; }
+  [data-color="01;36"] { color: light-dark(#00808c, #7fe8f0); font-weight: bold; }
+  [data-color="01;32"] { color: light-dark(#006010, #58c866); font-weight: bold; }
+
+  /* Touch screens don't have these keys. */
+  #keys { display: none; }
+  @media (pointer: coarse) {
+    #keys { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: 0.3em; padding: 0.3em 0; background: Canvas; }
+  }
+</style>
+<p>
+  This is a small Unix shell.  Its files are in minposixfs, a filesystem in TypeScript,
+  on a 16-mebibyte disk in this browser’s IndexedDB.  Type <code>help</code> to see
+  what commands there are.  The keys are like readline’s, but browsers only let us have
+  ^W and ^N in full screen (F11).
+</p>
+<pre id="output" role="log"></pre>
+<div id="line">
+  <label id="prompt" for="input"></label>
+  <input id="input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+</div>
+<pre id="below"></pre>
+<div id="keys">
+  <button value="Tab">Tab</button>
+  <button value="C-c">^C</button>
+  <button value="C-d">^D</button>
+  <button value="C-r">^R</button>
+  <button value="C-w">^W</button>
+  <button value="C-p">↑</button>
+  <button value="C-n">↓</button>
+</div>
+<input id="picker" type="file" multiple hidden>
+<pre id="ruler" aria-hidden="true">0000000000</pre>
+<script>
+const modules = {
+"web/page.js": function (exports, require) {
+"use strict";
+/* page: the web page, which is a terminal for the shell. */
+Object.defineProperty(exports, "__esModule", { value: true });
+require("web/buffer.js");
+const backend_1 = require("backend.js");
+const filesystem_1 = require("filesystem.js");
+const memory_1 = require("memory.js");
+const repair_1 = require("repair.js");
+const devices_1 = require("web/devices.js");
+const editor_1 = require("web/editor.js");
+const idb_1 = require("web/idb.js");
+const process_1 = require("web/process.js");
+const shell_1 = require("web/shell.js");
+const NBLOCKS = 32768, // 16 mebibytes
+SCROLLBACK = 1 << 20; // how much output to keep, as measure() says
+/* What the line editor calls these keys. */
+const KEYS = {
+    ArrowDown: 'C-n',
+    ArrowUp: 'C-p',
+    Enter: 'Enter',
+    Escape: 'Escape',
+    Tab: 'Tab',
+};
+function byId(id) {
+    return document.getElementById(id);
+}
+const output = byId('output'), line = byId('line'), // the prompt, and where to type
+prompt = byId('prompt'), input = byId('input'), below = byId('below'), picker = byId('picker'), // for files to upload
+ruler = byId('ruler'); // to see how wide characters are
+let color = '', // the last code for it in the output
+size = 0, // of the output
+isControlDown = false;
+/* Work out how much there is of some text, in characters.  The browser takes as long to
+   show a line as about 40 of those, even if there's less on it. */
+function measure(text) {
+    return text.length + 40 * (text.split('\n').length - 1);
+}
+const terminal = {
+    get columns() {
+        const { width } = ruler.getBoundingClientRect();
+        return Math.floor(output.clientWidth / (width / ruler.textContent.length)) - 1;
+    },
+    /* Codes like \x1b[01;34m change the color of whatever's after them. */
+    write(text) {
+        for (const [i, part] of text.split(/\x1b\[([\d;]*)m/).entries()) {
+            if (i % 2) {
+                color = part;
+                continue;
+            }
+            const span = document.createElement('span');
+            span.dataset.color = color;
+            span.textContent = part;
+            output.append(span);
+            size += measure(part);
+        }
+        while (size > SCROLLBACK && output.childNodes.length > 1) {
+            size -= measure(output.firstChild.textContent);
+            output.firstChild.remove();
+        }
+    },
+    complain(text) {
+        this.write(text);
+    },
+    pause() {
+        scrollTo(0, document.body.scrollHeight);
+        return new Promise((resolve) => { setTimeout(resolve); });
+    },
+    readLine(text, syntax) {
+        return editor.readLine(text, syntax);
+    },
+    /* Browsers only let us ask for files just after you've pressed a key. */
+    async upload(paths) {
+        if (paths.length)
+            throw new process_1.Failure('you choose the files after this, not here');
+        picker.value = ''; // because choosing the same ones isn't a change
+        picker.click();
+        await new Promise((resolve) => {
+            for (const type of ['change', 'cancel'])
+                picker.addEventListener(type, resolve, { once: true });
+        });
+        return Promise.all([...picker.files].map(async (file) => [file.name, new Uint8Array(await file.arrayBuffer())]));
+    },
+};
+const editor = new editor_1.LineEditor({
+    get columns() {
+        return terminal.columns;
+    },
+    draw(view) {
+        prompt.textContent = view.prompt ?? '';
+        below.textContent = view.below;
+        if (input.value != view.text)
+            input.value = view.text;
+        if (input.selectionStart != view.at || input.selectionEnd != view.at)
+            input.setSelectionRange(view.at, view.at);
+        if (view.prompt === undefined)
+            return;
+        input.focus();
+        scrollTo(0, document.body.scrollHeight);
+    },
+    /* The line that we've been showing is below the output, even if that didn't end with a
+       newline. */
+    replace(text) {
+        const isAtStart = /^$|\n$/.test(output.lastChild?.textContent ?? '');
+        terminal.write(isAtStart ? text : `\n${text}`);
+    },
+});
+const shell = new shell_1.Shell(terminal);
+/* The browser takes care of ordinary typing by itself. */
+function catchUp() {
+    editor.change(input.value, input.selectionStart ?? 0);
+}
+function press(key) {
+    if (key == 'C-c') {
+        shell.interrupt();
+        picker.dispatchEvent(new Event('cancel'));
+    }
+    catchUp();
+    return editor.press(key);
+}
+input.addEventListener('input', catchUp);
+document.addEventListener('keydown', (event) => {
+    const { key, ctrlKey, altKey, shiftKey, metaKey, isComposing } = event, isSelected = !getSelection().isCollapsed || input.selectionStart != input.selectionEnd, name = key.length > 1 ? KEYS[key] : ctrlKey ? `C-${key}` : altKey ? `M-${key}` : undefined;
+    isControlDown = ctrlKey && !shiftKey;
+    /* You can type after you've selected something in the output. */
+    if (key.length == 1 && !ctrlKey && !altKey && !metaKey)
+        input.focus();
+    /* Shift-Tab still goes to the rest of the page. */
+    if (!name || isComposing || metaKey || ctrlKey && altKey || shiftKey && key == 'Tab')
+        return;
+    if (name == 'C-c' && isSelected)
+        return; // which copies it
+    if (press(name))
+        event.preventDefault();
+});
+document.addEventListener('keyup', ({ ctrlKey, shiftKey }) => {
+    isControlDown = ctrlKey && !shiftKey;
+});
+/* The browser would leave out the newlines. */
+document.addEventListener('paste', (event) => {
+    const text = event.clipboardData?.getData('text') ?? '';
+    if (event.target == input && !text.includes('\n'))
+        return;
+    event.preventDefault();
+    catchUp();
+    editor.type(text.replace(/\r/g, ''));
+});
+/* Clicking anywhere lets you type, unless you're selecting something. */
+document.addEventListener('click', () => {
+    if (getSelection()?.isCollapsed)
+        input.focus();
+});
+for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('mousedown', (event) => event.preventDefault()); // to keep the focus
+    button.addEventListener('click', () => { press(button.value); });
+}
+/* Browsers don't let a page have Control-W, except in a window without tabs, such as
+   from "chromium --app=...".  But they can ask before they close it, and if you stay,
+   it will have done what you wanted. */
+addEventListener('beforeunload', (event) => {
+    if (!isControlDown)
+        return;
+    isControlDown = false;
+    press('C-w');
+    event.preventDefault();
+});
+/* Stop, because there's no disk any more. */
+function stop(reason) {
+    terminal.write(`\n${reason}\n`);
+    line.remove();
+}
+/* Browsers don't let every page use IndexedDB. */
+async function openDisk() {
+    try {
+        return await idb_1.IndexedDBBackend.open('minposixfs', NBLOCKS, () => stop('This disk is in use in another tab now.  To take it back, reload this one.'));
+    }
+    catch (e) {
+        terminal.write(`This page can't use IndexedDB, so your files will vanish when you close it.
+(${e.message})\n`);
+        return new memory_1.MemoryBackend(Buffer.alloc(NBLOCKS * backend_1.BLOCK));
+    }
+}
+async function main() {
+    const disk = await openDisk(), superblock = (0, filesystem_1.readSuperblock)(disk);
+    async function save() {
+        if (disk instanceof idb_1.IndexedDBBackend)
+            await disk.save();
+    }
+    /* You can close the page without unmounting the filesystem, or write to its disk with
+       dd, so it could always need a repair. */
+    if (superblock) {
+        (0, repair_1.repair)(disk, superblock[0], (problem) => terminal.write(`minfsck: ${problem}\n`), 0, 0);
+    }
+    else {
+        (0, filesystem_1.format)(disk, 0, 0);
+    }
+    (0, filesystem_1.mount)(disk);
+    try {
+        (0, devices_1.makeDevices)(disk);
+    }
+    catch (e) {
+        terminal.complain(`some of /dev is missing: ${e.message}\n`);
+    }
+    await save();
+    for (let line = await shell.readLine(); line !== undefined; line = await shell.readLine()) {
+        await shell.run(line);
+        await save();
+    }
+    /* That was Control-D.  Browsers don't let a page close every kind of tab. */
+    (0, filesystem_1.unmount)();
+    await save();
+    isControlDown = false;
+    window.close();
+    stop('The disk is unmounted, so you can close this tab.  To start again, reload it.');
+}
+main().catch((e) => stop(`Something's wrong: ${e.message}.  To repair the disk, reload the page.`));
+},
+"web/buffer.js": function (exports, require) {
+"use strict";
+/* buffer: a stand-in for Node's Buffer, for browsers.  It only has what the
+   filesystem and the shell use. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.standIn = void 0;
+class Bytes extends Uint8Array {
+    readUInt32LE(at = 0) {
+        return this.readInt32LE(at) >>> 0;
+    }
+    readInt32LE(at) {
+        return this[at] | this[at + 1] << 8 | this[at + 2] << 16 | this[at + 3] << 24;
+    }
+    writeUInt32LE(value, at = 0) {
+        for (let i = 0; i < 4; i++)
+            this[at + i] = value >>> 8 * i;
+    }
+    readBigUInt64LE(at) {
+        return BigInt(this.readUInt32LE(at)) | BigInt(this.readUInt32LE(at + 4)) << 32n;
+    }
+    writeBigUInt64LE(value, at) {
+        this.writeUInt32LE(Number(value & 0xffffffffn), at);
+        this.writeUInt32LE(Number(value >> 32n & 0xffffffffn), at + 4);
+    }
+    writeBigInt64LE(value, at) {
+        this.writeBigUInt64LE(value, at);
+    }
+    copy(target, to = 0, start = 0, end = this.length) {
+        target.set(this.subarray(start, Math.min(end, start + target.length - to)), to);
+    }
+    equals(other) {
+        return this.length == other.length && this.every((byte, i) => byte == other[i]);
+    }
+    /* In these, there's a character for each byte. */
+    toString(_encoding, start = 0, end = this.length) {
+        return Array.from(this.subarray(start, end), (byte) => String.fromCharCode(byte)).join('');
+    }
+    write(text, at, _encoding) {
+        for (let i = 0; i < text.length; i++)
+            this[at + i] = text.charCodeAt(i);
+    }
+}
+exports.standIn = {
+    alloc(size) {
+        return new Bytes(size);
+    },
+    /* Copy an array or a string, but share an ArrayBuffer, like Node. */
+    from(data) {
+        if (typeof data != 'string')
+            return new Bytes(data);
+        const bytes = new Bytes(data.length);
+        bytes.write(data, 0);
+        return bytes;
+    },
+    concat(parts) {
+        const whole = new Bytes(parts.reduce((total, { length }) => total + length, 0));
+        let at = 0;
+        for (const part of parts) {
+            whole.set(part, at);
+            at += part.length;
+        }
+        return whole;
+    },
+};
+globalThis.Buffer ??= exports.standIn;
+},
+"backend.js": function (exports, require) {
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.BLOCK = void 0;
+exports.BLOCK = 512;
+},
+"filesystem.js": function (exports, require) {
+"use strict";
+/* filesystem: a minimal filesystem with the semantics POSIX requires.
+
+   This carries out requests in the protocol that Linux speaks on /dev/fuse,
+   defined in <linux/fuse.h>.  The kernel resolves pathnames, checks
+   permissions, and keeps track of file descriptors, mappings and locks, so
+   none of that is here.
+
+   A file is a set of 512-byte disk blocks:
+
+   - Block 0 of the file is its inode, a struct fuse_attr.  The inode number
+     is the number of the disk block it's in.  The root directory's is 1.  If
+     it's a directory, the number of the one it's in comes after that.
+   - Blocks 1 and up are its contents.  A symlink's are the pathname it
+     points to.  A directory's are 256-byte entries, each an inode number and
+     a name, or zeros where there's no entry.  There are none for . and ..,
+     but we act as if there were.
+
+   After them comes the owner table.  It has 8 bytes for each disk block, saying
+   which file it belongs to, by inode number, and which block of that file it is;
+   or zeros, if it's free.  To mount the filesystem, we read all of that to find
+   out where each file's blocks are, and which disk blocks are free.
+
+   The first and last blocks of the disk are superblocks.  They're the same, in
+   case one gets damaged. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.changed = exports.files = exports.nfree = exports.table = exports.nblocks = exports.CTIME = exports.MTIME = exports.ATIME = exports.PARENT = exports.ATTR_SIZE = exports.RDEV = exports.GID = exports.UID = exports.NLINK = exports.MODE = exports.NANOSECONDS = exports.SECONDS = exports.BLOCKS = exports.SIZE = exports.INO = exports.MAX_IO = exports.MAX_SIZE = exports.EMPTY = exports.NAME_MAX = exports.ENTRY = exports.ROOT = exports.PER_BLOCK = exports.OWNER = exports.ENOTEMPTY = exports.ENOSYS = exports.ENAMETOOLONG = exports.ENOSPC = exports.EFBIG = exports.EEXIST = exports.EIO = exports.ENOENT = exports.S_IFLNK = exports.S_IFREG = exports.S_IFDIR = exports.S_IFMT = void 0;
+exports.u64 = u64;
+exports.readBlock = readBlock;
+exports.writeBlock = writeBlock;
+exports.patch = patch;
+exports.setOwners = setOwners;
+exports.mark = mark;
+exports.isFree = isFree;
+exports.locate = locate;
+exports.insert = insert;
+exports.take = take;
+exports.release = release;
+exports.erase = erase;
+exports.getFile = getFile;
+exports.writeInode = writeInode;
+exports.trim = trim;
+exports.fullSize = fullSize;
+exports.entries = entries;
+exports.find = find;
+exports.vacancy = vacancy;
+exports.setEntry = setEntry;
+exports.removeEntry = removeEntry;
+exports.changeLinks = changeLinks;
+exports.makeInode = makeInode;
+exports.create = create;
+exports.respond = respond;
+exports.forgetAttributes = forgetAttributes;
+exports.attach = attach;
+exports.readOwners = readOwners;
+exports.readSuperblock = readSuperblock;
+exports.setClean = setClean;
+exports.format = format;
+exports.mount = mount;
+exports.unmount = unmount;
+const backend_1 = require("backend.js");
+/* These are Linux's numbers, wherever this runs, because the protocol is too. */
+exports.S_IFMT = 0o170000, exports.S_IFDIR = 0o040000, exports.S_IFREG = 0o100000, exports.S_IFLNK = 0o120000, exports.ENOENT = 2, exports.EIO = 5, exports.EEXIST = 17, exports.EFBIG = 27, exports.ENOSPC = 28, exports.ENAMETOOLONG = 36, exports.ENOSYS = 38, exports.ENOTEMPTY = 39;
+exports.OWNER = 8, exports.PER_BLOCK = backend_1.BLOCK / exports.OWNER, exports.ROOT = 1, exports.ENTRY = 256, exports.NAME_MAX = exports.ENTRY - 4, exports.EMPTY = Buffer.alloc(0);
+/* The owner table has 32 bits for the number of a block in a file, and the
+   first one is the inode. */
+exports.MAX_SIZE = (2 ** 32 - 1) * backend_1.BLOCK;
+/* How many names to keep in memory.  They take about 20 megabytes. */
+const MAX_NAMES = 100000;
+/* The most that Linux accepts for a pathname, counting the null at the end. */
+const PATH_MAX = 4096;
+/* The most data to read or write in one request: Linux's default limit. */
+exports.MAX_IO = 128 * 1024;
+/* How long the kernel may cache what we tell it, in seconds.  Nothing changes
+   without its knowledge, so this is 30 years. */
+const VALID = 1e9;
+/* Offsets in struct fuse_attr, and thus in our inodes. */
+exports.INO = 0, exports.SIZE = 8, exports.BLOCKS = 16, exports.SECONDS = 24, exports.NANOSECONDS = 48, exports.MODE = 60, exports.NLINK = 64, exports.UID = 68, exports.GID = 72, exports.RDEV = 76, exports.ATTR_SIZE = 88, exports.PARENT = 88; // not in the struct
+/* Indices in those arrays. */
+exports.ATIME = 0, exports.MTIME = 1, exports.CTIME = 2;
+/* What's in a superblock.  The second half is a copy of the first, so we can tell
+   if something's wrong with it. */
+const MAGIC = 'minPOSIX', NBLOCKS = 8, // the size of the filesystem, in 64 bits
+IS_CLEAN = 16; // 1 if it's been unmounted, or else 0
+let disk, hasFailed, // whether anything we asked it to do has failed
+used, // a bit for each block that a file could have
+cursor; // where to start looking for a free one
+exports.files = new Map(); // by inode number
+/* The directories used most recently, the last one last, by inode number. */
+const cache = new Map();
+/* The directories that the last request put something in, or removed something from. */
+exports.changed = new Set();
+/* Pack 32-bit integers.  A 64-bit field takes two, with the low half first. */
+function u32s(...values) {
+    return Buffer.from(Uint32Array.from(values).buffer);
+}
+function u64(data, at) {
+    return Number(data.readBigUInt64LE(at));
+}
+/* Give up on a request if the disk has failed. */
+function check(status) {
+    if (!status)
+        return;
+    hasFailed = true;
+    throw status;
+}
+function readBlock(b) {
+    const [status, data] = disk.read(b);
+    check(status);
+    return data;
+}
+function writeBlock(b, data) {
+    check(disk.write(b, data));
+}
+/* Change part of a block, using as much of `data` as fits in it. */
+function patch(b, at, data) {
+    const isWhole = at == 0 && data.length >= backend_1.BLOCK, block = isWhole ? Buffer.alloc(backend_1.BLOCK) : readBlock(b);
+    data.copy(block, at);
+    writeBlock(b, block);
+}
+/* Record in the owner table that `count` disk blocks, from b on, are the blocks
+   of a file from n on, or if `ino` is 0, that they're free.  Their entries have to
+   be in one block of the table, so that this can't fail halfway. */
+function setOwners(b, count, ino, n) {
+    const tableBlock = exports.table + Math.floor(b / exports.PER_BLOCK), block = readBlock(tableBlock);
+    for (let i = 0; i < count; i++) {
+        const at = (b + i) % exports.PER_BLOCK * exports.OWNER;
+        block.writeUInt32LE(ino, at);
+        block.writeUInt32LE(ino && n + i, at + 4);
+    }
+    writeBlock(tableBlock, block);
+}
+/* Mark disk blocks as in use, or if `value` is 0, as free. */
+function mark(b, count, value) {
+    for (let i = b; i < b + count; i++) {
+        const at = Math.floor(i / 8), bit = 1 << i % 8;
+        used[at] = value ? used[at] | bit : used[at] & ~bit;
+    }
+    exports.nfree += value ? -count : count;
+}
+function isFree(b) {
+    return !(used[Math.floor(b / 8)] >> b % 8 & 1);
+}
+/* Find the first free disk block from b on, or if there's none, from the
+   beginning.  There has to be one somewhere. */
+function nextFree(b) {
+    for (;;) {
+        if (b >= exports.table)
+            b = exports.ROOT;
+        if (isFree(b))
+            return b;
+        b += used[Math.floor(b / 8)] == 0xff ? 8 - b % 8 : 1;
+    }
+}
+/* Find the last extent that starts at block n of a file or before, or -1. */
+function search(extents, n) {
+    let low = 0, high = extents.length;
+    while (low < high) {
+        const middle = Math.floor((low + high) / 2);
+        if (extents[middle].n <= n) {
+            low = middle + 1;
+        }
+        else {
+            high = middle;
+        }
+    }
+    return low - 1;
+}
+/* Find which disk block has block n of a file.  It's 0 if there isn't one. */
+function locate(extents, n) {
+    const i = search(extents, n);
+    if (i < 0 || n >= extents[i].n + extents[i].count)
+        return 0;
+    return extents[i].b + n - extents[i].n;
+}
+/* Add some blocks to a file's extents.  If they carry on from the extent before
+   them, that just gets longer. */
+function insert(extents, { n, b, count }) {
+    const i = search(extents, n), before = extents[i];
+    if (before && n == before.n + before.count && b == before.b + before.count) {
+        before.count += count;
+    }
+    else {
+        extents.splice(i + 1, 0, { n, b, count });
+    }
+}
+/* Give a file some blocks, which were free until now. */
+function take(ino, { n, b, count }) {
+    const end = b + count;
+    while (b < end) {
+        const some = Math.min(end - b, exports.PER_BLOCK - b % exports.PER_BLOCK);
+        setOwners(b, some, ino, n);
+        mark(b, some, 1);
+        insert(exports.files.get(ino).extents, { n, b, count: some });
+        n += some;
+        b += some;
+    }
+    cursor = end;
+}
+/* Take away a file's blocks from block `from` on.  This goes backwards. */
+function release(ino, from) {
+    const { extents } = exports.files.get(ino);
+    while (extents.length) {
+        const last = extents[extents.length - 1], { n, b, count } = last, end = b + count, start = Math.max(b, b + from - n, end - 1 - (end - 1) % exports.PER_BLOCK);
+        if (start >= end)
+            break;
+        setOwners(start, end - start, 0, 0);
+        mark(start, end - start, 0);
+        last.count = start - b;
+        if (!last.count)
+            extents.pop();
+    }
+}
+/* Because release() goes backwards, the inode goes last.  So no new file can get
+   its number while there are still blocks in the owner table that belong to it. */
+function erase(ino) {
+    release(ino, 0);
+    exports.files.delete(ino);
+    cache.delete(ino);
+}
+/* Get what's in memory about a file, reading its inode first if we need to. */
+function getFile(ino) {
+    const file = exports.files.get(ino);
+    if (file.links < 0) {
+        const inode = readBlock(ino);
+        file.links = inode.readUInt32LE(exports.NLINK);
+        file.isDirectory = (inode.readUInt32LE(exports.MODE) & exports.S_IFMT) == exports.S_IFDIR;
+        file.parent = inode.readUInt32LE(exports.PARENT);
+    }
+    return file;
+}
+/* Write an inode, with the file's links as they are now. */
+function writeInode(ino, inode) {
+    const { links, parent } = getFile(ino);
+    inode.writeUInt32LE(links, exports.NLINK);
+    inode.writeUInt32LE(parent, exports.PARENT);
+    writeBlock(ino, inode);
+}
+/* Set some of the times in an inode to the current time. */
+function stamp(inode, ...times) {
+    const now = Date.now();
+    for (const time of times) {
+        inode.writeBigInt64LE(BigInt(Math.floor(now / 1000)), exports.SECONDS + 8 * time);
+        inode.writeUInt32LE(now % 1000 * 1e6, exports.NANOSECONDS + 4 * time);
+    }
+}
+function touch(ino, time) {
+    const inode = readBlock(ino);
+    stamp(inode, time);
+    writeInode(ino, inode);
+}
+/* Read `length` bytes of a file's contents, or fewer if it ends first. */
+function readContents(ino, start, length) {
+    const { extents } = exports.files.get(ino), available = Math.max(0, u64(readBlock(ino), exports.SIZE) - start), data = Buffer.alloc(Math.min(length, available)), end = start + data.length;
+    for (let at = start; at < end; at += backend_1.BLOCK - at % backend_1.BLOCK) {
+        const b = locate(extents, 1 + Math.floor(at / backend_1.BLOCK));
+        if (b)
+            readBlock(b).copy(data, at - start, at % backend_1.BLOCK);
+    }
+    return data;
+}
+/* Write `data`, or as much of it as there's room for, and return how much that
+   was.  It's an error if there's no room for any.
+
+   If the file needs more blocks, we write their contents while they're still
+   free, and only give them to the file at the end.  So if we die before then,
+   there are zeros in their place, but there's never anything else past the end
+   of a file.  And if the disk fails, a directory has all its old entries, and
+   no more. */
+function writeContents(ino, start, data) {
+    const { extents } = exports.files.get(ino), inode = readBlock(ino), first = 1 + Math.floor(start / backend_1.BLOCK), last = Math.ceil((start + data.length) / backend_1.BLOCK), added = [];
+    let n = first, b = cursor;
+    for (let room = exports.nfree; n <= last; n++) {
+        if (locate(extents, n))
+            continue;
+        if (!room--)
+            break;
+        const block = Buffer.alloc(backend_1.BLOCK), at = (n - 1) * backend_1.BLOCK;
+        data.copy(block, Math.max(0, start - at), Math.max(0, at - start));
+        b = nextFree(b);
+        writeBlock(b, block);
+        insert(added, { n, b, count: 1 });
+        b++;
+    }
+    if (n == first && data.length)
+        throw exports.ENOSPC;
+    const end = Math.min(start + data.length, (n - 1) * backend_1.BLOCK);
+    inode.writeBigUInt64LE(BigInt(Math.max(u64(inode, exports.SIZE), end)), exports.SIZE);
+    stamp(inode, exports.MTIME, exports.CTIME);
+    writeInode(ino, inode);
+    for (let at = start; at < end; at += backend_1.BLOCK - at % backend_1.BLOCK) {
+        const old = locate(extents, 1 + Math.floor(at / backend_1.BLOCK));
+        if (old)
+            patch(old, at % backend_1.BLOCK, data.subarray(at - start, end - start));
+    }
+    for (const extent of added)
+        take(ino, extent);
+    return end - start;
+}
+/* Discard what a file has past offset `size`, leaving zeros in case it grows. */
+function trim(ino, size) {
+    const n = Math.ceil(size / backend_1.BLOCK), last = locate(exports.files.get(ino).extents, n), kept = size % backend_1.BLOCK;
+    release(ino, n + 1);
+    if (kept && last)
+        patch(last, kept, Buffer.alloc(backend_1.BLOCK - kept));
+}
+/* Find how long a file would be if its last block were full. */
+function fullSize({ extents }) {
+    const { n, count } = extents[extents.length - 1];
+    return (n + count - 1) * backend_1.BLOCK;
+}
+/* Generate the entries of a directory from offset `start` on.  If its size is damaged,
+   this still stops. */
+function* entries(dir, start = 0) {
+    const size = Math.min(u64(readBlock(dir), exports.SIZE), fullSize(exports.files.get(dir)));
+    for (let from = start; from < size; from += exports.MAX_IO) {
+        const data = readContents(dir, from, exports.MAX_IO);
+        for (let i = 0; i < data.length; i += exports.ENTRY) {
+            const ino = data.readUInt32LE(i), name = data.toString('latin1', i + 4, i + exports.ENTRY).replace(/\0+$/, '');
+            if (ino)
+                yield { at: from + i, ino, name };
+        }
+    }
+}
+/* Get a directory's names from the cache, reading them first if need be. */
+function namesIn(dir) {
+    const names = cache.get(dir) ?? readNames(dir);
+    cache.delete(dir);
+    cache.set(dir, names);
+    return names;
+}
+/* Read a directory's names, and make room for them in the cache. */
+function readNames(dir) {
+    const names = { entries: new Map(), gaps: [] };
+    let end = 0;
+    for (const entry of entries(dir)) {
+        for (; end < entry.at; end += exports.ENTRY)
+            names.gaps.push(end);
+        names.entries.set(entry.name, entry);
+        end += exports.ENTRY;
+    }
+    let total = names.entries.size;
+    for (const old of cache.values())
+        total += old.entries.size;
+    for (const [ino, old] of cache) {
+        if (total <= MAX_NAMES)
+            break;
+        total -= old.entries.size;
+        cache.delete(ino);
+    }
+    return names;
+}
+function find(dir, name) {
+    return namesIn(dir).entries.get(name);
+}
+/* Find an offset for a new entry.  It's an error if the name is already there. */
+function vacancy(dir, name) {
+    const { entries, gaps } = namesIn(dir);
+    if (entries.has(name))
+        throw exports.EEXIST;
+    return gaps.length ? gaps[gaps.length - 1] : entries.size * exports.ENTRY;
+}
+/* Write a directory entry, either where vacancy() said, or in place of one with
+   the same name. */
+function setEntry(dir, at, ino, name) {
+    const { entries, gaps } = namesIn(dir), entry = Buffer.alloc(exports.ENTRY);
+    entry.writeUInt32LE(ino);
+    entry.write(name, 4, 'latin1');
+    writeContents(dir, at, entry);
+    entries.set(name, { at, ino, name });
+    if (at == gaps[gaps.length - 1])
+        gaps.pop();
+    exports.changed.add(dir);
+}
+/* This never moves other entries, because a program that's reading the directory
+   might then miss them. */
+function removeEntry(dir, { at, name }) {
+    const { entries, gaps } = namesIn(dir);
+    writeContents(dir, at, Buffer.alloc(exports.ENTRY));
+    entries.delete(name);
+    gaps.push(at);
+    exports.changed.add(dir);
+}
+/* Count a file's entry in a directory, or if `change` is -1, stop counting it.
+   This goes right after setEntry() or removeEntry().  It only changes what's in
+   memory, so touch() has to come after it. */
+function changeLinks(dir, ino, change) {
+    const file = getFile(ino);
+    file.links += change;
+    if (file.isDirectory) {
+        file.links += change; // for its entry for .
+        getFile(dir).links += change; // for its entry for ..
+        if (change > 0)
+            file.parent = dir;
+    }
+}
+function makeInode(ino, uid, gid, mode) {
+    const inode = Buffer.alloc(backend_1.BLOCK);
+    inode.writeUInt32LE(ino, exports.INO);
+    inode.writeUInt32LE(uid, exports.UID);
+    inode.writeUInt32LE(gid, exports.GID);
+    inode.writeUInt32LE(mode, exports.MODE);
+    stamp(inode, exports.ATIME, exports.MTIME, exports.CTIME);
+    return inode;
+}
+/* Make a file with nothing in it, that's going to have an entry in a directory.
+   There has to be a free block for its inode. */
+function newInode(dir, uid, gid, mode, rdev) {
+    const ino = nextFree(cursor), inode = makeInode(ino, uid, gid, mode), isDirectory = (mode & exports.S_IFMT) == exports.S_IFDIR, links = isDirectory ? 2 : 1;
+    inode.writeUInt32LE(rdev, exports.RDEV);
+    exports.files.set(ino, { extents: [], lookups: 0, links, isDirectory, parent: dir });
+    writeInode(ino, inode);
+    take(ino, { n: 0, b: ino, count: 1 });
+    return ino;
+}
+/* Get a struct fuse_attr.  What we don't keep on the disk goes in now. */
+function attributes(ino) {
+    const attr = readBlock(ino).subarray(0, exports.ATTR_SIZE), { extents, links } = getFile(ino);
+    let count = 0;
+    for (const extent of extents)
+        count += extent.count;
+    attr.writeUInt32LE(count, exports.BLOCKS);
+    attr.writeUInt32LE(links, exports.NLINK);
+    return attr;
+}
+/* Tell the kernel about a file with a struct fuse_entry_out. */
+function introduce(ino) {
+    const attr = attributes(ino);
+    exports.files.get(ino).lookups++;
+    return Buffer.concat([u32s(ino, 0, 0, 0, VALID, 0, VALID, 0, 0, 0), attr]);
+}
+/* Get the null-terminated filename at an offset in a request. */
+function filename(body, at) {
+    const name = body.toString('latin1', at, body.indexOf(0, at));
+    if (name.length > exports.NAME_MAX)
+        throw exports.ENAMETOOLONG;
+    return name;
+}
+/* A new file's group is its directory's, as in BSD.  The user creating it might
+   not belong to that group, so it can't start out set-group-ID. */
+function create(dir, name, uid, mode, rdev, contents) {
+    const at = vacancy(dir, name), gid = readBlock(dir).readUInt32LE(exports.GID), needed = 2 + Math.ceil(contents.length / backend_1.BLOCK);
+    /* One of the two is for the inode, and the directory might need the other. */
+    if (exports.nfree < needed)
+        throw exports.ENOSPC;
+    const ino = newInode(dir, uid, gid, mode & ~0o2000, rdev);
+    writeContents(ino, 0, contents);
+    setEntry(dir, at, ino, name);
+    if (getFile(ino).isDirectory) {
+        getFile(dir).links++; // for its entry for ..
+        touch(dir, exports.CTIME);
+    }
+    return introduce(ino);
+}
+function checkRemovable(ino) {
+    if (getFile(ino).isDirectory && namesIn(ino).entries.size)
+        throw exports.ENOTEMPTY;
+}
+/* Choose version 7.15 of the protocol, the last without BATCH_FORGET.  The flag
+   is FUSE_BIG_WRITES, so that a WRITE can have more than 4096 bytes. */
+function init() {
+    return u32s(7, 15, exports.MAX_IO, 1 << 5, 0, exports.MAX_IO);
+}
+function lookup({ node, body }) {
+    const entry = find(node, filename(body, 0));
+    if (!entry)
+        throw exports.ENOENT;
+    return introduce(entry.ino);
+}
+/* The kernel sends this when it has no more use for a file, so not while any
+   program has it open.  If it has no links either, it can go. */
+function forget({ node, body }) {
+    const file = exports.files.get(node);
+    file.lookups -= body.readUInt32LE(0);
+    if (!file.lookups && !file.links)
+        erase(node);
+    return exports.EMPTY;
+}
+function getattr({ node }) {
+    return Buffer.concat([u32s(VALID, 0, 0, 0), attributes(node)]);
+}
+/* What SETATTR can change: the bit that says to, and the offset and length of
+   the field in struct fuse_attr.  It's 8 bytes later in fuse_setattr_in. */
+const SET_SIZE = 1 << 3, SETTABLE = [
+    [1 << 0, exports.MODE, 4],
+    [1 << 1, exports.UID, 4],
+    [1 << 2, exports.GID, 4],
+    [SET_SIZE, exports.SIZE, 8],
+    [1 << 4, exports.SECONDS + 8 * exports.ATIME, 8],
+    [1 << 4, exports.NANOSECONDS + 4 * exports.ATIME, 4],
+    [1 << 5, exports.SECONDS + 8 * exports.MTIME, 8],
+    [1 << 5, exports.NANOSECONDS + 4 * exports.MTIME, 4],
+];
+function setattr(request) {
+    const { node, body } = request, inode = readBlock(node), valid = body.readUInt32LE(0);
+    stamp(inode, exports.CTIME);
+    if (valid & SET_SIZE) {
+        const size = u64(body, exports.SIZE + 8);
+        if (size > exports.MAX_SIZE)
+            throw exports.EFBIG;
+        trim(node, size);
+        stamp(inode, exports.MTIME);
+    }
+    for (const [bit, at, length] of SETTABLE) {
+        if (valid & bit)
+            body.copy(inode, at, at + 8, at + 8 + length);
+    }
+    writeInode(node, inode);
+    return getattr(request);
+}
+function mknod({ node, uid, body }) {
+    const mode = body.readUInt32LE(0), rdev = body.readUInt32LE(4);
+    return create(node, filename(body, 16), uid, mode, rdev, exports.EMPTY);
+}
+function mkdir({ node, uid, body }) {
+    const mode = exports.S_IFDIR | body.readUInt32LE(0);
+    return create(node, filename(body, 8), uid, mode, 0, exports.EMPTY);
+}
+function symlink({ node, uid, body }) {
+    const name = filename(body, 0), target = body.subarray(name.length + 1, body.length - 1);
+    return create(node, name, uid, exports.S_IFLNK | 0o777, 0, target);
+}
+/* This does RMDIR too.  The kernel has checked that it got the right one. */
+function unlink({ node, body }) {
+    const entry = find(node, filename(body, 0));
+    if (!entry)
+        throw exports.ENOENT;
+    checkRemovable(entry.ino);
+    removeEntry(node, entry);
+    changeLinks(node, entry.ino, -1);
+    touch(entry.ino, exports.CTIME);
+    if (getFile(entry.ino).isDirectory)
+        touch(node, exports.CTIME);
+    return exports.EMPTY;
+}
+function rename({ node, body }) {
+    const newdir = body.readUInt32LE(0), oldname = filename(body, 8), newname = filename(body, 8 + oldname.length + 1), source = find(node, oldname), victim = find(newdir, newname);
+    if (!source)
+        throw exports.ENOENT;
+    if (victim)
+        checkRemovable(victim.ino);
+    setEntry(newdir, victim ? victim.at : vacancy(newdir, newname), source.ino, newname);
+    changeLinks(newdir, source.ino, 1);
+    if (victim)
+        changeLinks(newdir, victim.ino, -1);
+    removeEntry(node, source);
+    changeLinks(node, source.ino, -1);
+    touch(source.ino, exports.CTIME);
+    if (victim)
+        touch(victim.ino, exports.CTIME);
+    if (getFile(source.ino).isDirectory) {
+        touch(node, exports.CTIME);
+        touch(newdir, exports.CTIME);
+    }
+    return exports.EMPTY;
+}
+function link({ node, body }) {
+    const ino = body.readUInt32LE(0), name = filename(body, 8);
+    setEntry(node, vacancy(node, name), ino, name);
+    changeLinks(node, ino, 1);
+    touch(ino, exports.CTIME);
+    return introduce(ino);
+}
+function readlink({ node }) {
+    touch(node, exports.ATIME);
+    return readContents(node, 0, PATH_MAX - 1);
+}
+/* This does OPENDIR too.  We have no use for file handles, or for flags. */
+function open() {
+    return u32s(0, 0, 0, 0);
+}
+function read({ node, body }) {
+    const start = u64(body, 8), length = body.readUInt32LE(16);
+    touch(node, exports.ATIME);
+    return readContents(node, start, length);
+}
+function write({ node, body }) {
+    const start = u64(body, 8), data = body.subarray(40);
+    if (start >= exports.MAX_SIZE)
+        throw exports.EFBIG;
+    return u32s(writeContents(node, start, data.subarray(0, exports.MAX_SIZE - start)), 0);
+}
+/* Generate the entries of a directory that programs should see, from offset
+   `start` on.  Those for . and .., which aren't on the disk, come first. */
+function* listing(dir, start) {
+    if (start < exports.ENTRY)
+        yield { at: 0, ino: dir, name: '.' };
+    if (start < 2 * exports.ENTRY)
+        yield { at: exports.ENTRY, ino: getFile(dir).parent, name: '..' };
+    for (const { at, ino, name } of entries(dir, Math.max(0, start - 2 * exports.ENTRY))) {
+        yield { at: at + 2 * exports.ENTRY, ino, name };
+    }
+}
+/* The offset in a struct fuse_dirent is where to go on reading after it. */
+function readdir({ node, body }) {
+    const start = u64(body, 8), dirents = [];
+    let room = body.readUInt32LE(16);
+    touch(node, exports.ATIME);
+    for (const { at, ino, name } of listing(node, start)) {
+        const type = readBlock(ino).readUInt32LE(exports.MODE) >> 12, header = u32s(ino, 0, at + exports.ENTRY, 0, name.length, type), padded = name.padEnd(8 * Math.ceil(name.length / 8), '\0'), dirent = Buffer.concat([header, Buffer.from(padded, 'latin1')]);
+        room -= dirent.length;
+        if (room < 0)
+            break;
+        dirents.push(dirent);
+    }
+    return Buffer.concat(dirents);
+}
+/* A struct fuse_kstatfs has counts of blocks, then of inodes, then sizes. */
+function statfs() {
+    const all = [exports.table, 0], unused = [exports.nfree, 0], sizes = [backend_1.BLOCK, exports.NAME_MAX, backend_1.BLOCK], spare = [0, 0, 0, 0, 0, 0, 0];
+    return u32s(...all, ...unused, ...unused, ...all, ...unused, ...sizes, ...spare);
+}
+function fsync() {
+    check(disk.flush());
+    return exports.EMPTY;
+}
+/* For the other opcodes, the kernel makes do with ENOSYS. */
+const FORGET = 2, ops = {
+    1: lookup,
+    [FORGET]: forget,
+    3: getattr,
+    4: setattr,
+    5: readlink,
+    6: symlink,
+    8: mknod,
+    9: mkdir,
+    10: unlink,
+    11: unlink,
+    12: rename,
+    13: link,
+    14: open,
+    15: read,
+    16: write,
+    17: statfs,
+    20: fsync,
+    26: init,
+    27: open,
+    28: readdir,
+    30: fsync,
+};
+/* Carry out a request, which starts with a struct fuse_in_header, and return the
+   reply, which is empty for the ones that don't get any. */
+function respond(request) {
+    const opcode = request.readUInt32LE(4), unique = request.subarray(8, 16), node = request.readUInt32LE(16), uid = request.readUInt32LE(24), body = request.subarray(40);
+    let reply = exports.EMPTY, error = 0;
+    exports.changed.clear();
+    try {
+        if (!(opcode in ops))
+            throw exports.ENOSYS;
+        reply = ops[opcode]({ node, uid, body });
+    }
+    catch (e) {
+        error = typeof e == 'number' ? e : exports.EIO;
+        if (typeof e != 'number')
+            console.error(e);
+    }
+    if (opcode == FORGET)
+        return exports.EMPTY;
+    return Buffer.concat([u32s(16 + reply.length, -error), unique, reply]);
+}
+/* Get a message that makes the kernel forget a file's attributes.  It has to get one
+   for each directory that changes, before the reply to the request that changed it.
+
+   If a program looked at the directory just before that, the kernel might still be
+   about to deal with our answer.  It knows that a change makes that out of date, but
+   without this message, it would believe it anyway, until the next change. */
+function forgetAttributes(ino) {
+    const FUSE_NOTIFY_INVAL_INODE = 2;
+    return u32s(40, FUSE_NOTIFY_INVAL_INODE, 0, 0, ino, 0, -1, -1, 0, 0);
+}
+/* Get ready to use a disk, as if there were nothing on it. */
+function attach(backend, size) {
+    disk = backend;
+    hasFailed = false;
+    exports.nblocks = size;
+    exports.table = exports.nblocks - 1 - Math.ceil(exports.nblocks / exports.PER_BLOCK);
+    if (exports.table <= exports.ROOT)
+        throw new Error('it is too small');
+    used = new Uint8Array(Math.ceil(exports.table / 8));
+    exports.nfree = exports.table - exports.ROOT;
+    cursor = exports.ROOT;
+    exports.files = new Map();
+    cache.clear();
+}
+/* Read the owner table to find out which blocks each file has.  This only believes
+   the entries that isPossible() likes. */
+function readOwners(isPossible) {
+    let owners = exports.EMPTY;
+    for (let b = 0; b < exports.table; b++) {
+        const at = b % exports.PER_BLOCK * exports.OWNER;
+        if (!at)
+            owners = readBlock(exports.table + b / exports.PER_BLOCK);
+        const ino = owners.readUInt32LE(at), n = owners.readUInt32LE(at + 4);
+        if (!ino || isPossible && !isPossible(ino, n, b))
+            continue;
+        if (!exports.files.has(ino)) {
+            exports.files.set(ino, { extents: [], lookups: 0, links: -1, isDirectory: false, parent: 0 });
+        }
+        insert(exports.files.get(ino).extents, { n, b, count: 1 });
+        mark(b, 1, 1);
+    }
+    /* Making a copy gets rid of the spare room that V8 leaves in an array, which is
+       over a third of what each file takes. */
+    for (const file of exports.files.values())
+        file.extents = file.extents.slice();
+}
+/* Find a good superblock at one end of the disk or the other, if there is one, and
+   get the size of the filesystem, and whether it's been unmounted. */
+function readSuperblock(backend) {
+    for (const b of [0, backend.getmetadata().nblocks - 1]) {
+        const [status, data] = backend.read(b), half = data.subarray(0, backend_1.BLOCK / 2), isGood = !status && half.equals(data.subarray(backend_1.BLOCK / 2));
+        if (!isGood || half.toString('latin1', 0, MAGIC.length) != MAGIC)
+            continue;
+        return [u64(half, NBLOCKS), half.readUInt32LE(IS_CLEAN) == 1];
+    }
+    return undefined;
+}
+/* Say in the superblocks whether the disk has been unmounted, once everything else
+   is on it.  This only writes one at a time, so that there's always a good one. */
+function setClean(isClean) {
+    const half = Buffer.alloc(backend_1.BLOCK / 2);
+    half.write(MAGIC, 0, 'latin1');
+    half.writeUInt32LE(isClean, IS_CLEAN);
+    half.writeBigUInt64LE(BigInt(exports.nblocks), NBLOCKS);
+    for (const b of [0, exports.nblocks - 1]) {
+        fsync();
+        writeBlock(b, Buffer.concat([half, half]));
+    }
+    fsync();
+}
+/* Make a filesystem with only a root directory, whatever was on the disk before.
+   It doesn't matter what's in the free blocks. */
+function format(backend, uid, gid) {
+    attach(backend, backend.getmetadata().nblocks);
+    for (let b = exports.table; b < exports.nblocks - 1; b++)
+        writeBlock(b, Buffer.alloc(backend_1.BLOCK));
+    newInode(exports.ROOT, uid, gid, exports.S_IFDIR | 0o755, 0);
+    setClean(1);
+}
+/* Get ready for requests. */
+function mount(backend) {
+    const [size, isClean] = readSuperblock(backend) ?? [0, false];
+    if (!size)
+        throw new Error("it isn't a minposixfs");
+    if (!isClean)
+        throw new Error("it's in use, or it wasn't unmounted, so it needs minfsck");
+    attach(backend, size);
+    readOwners();
+    setClean(0);
+}
+/* Finish with the disk.  The kernel doesn't tell us to forget files now, so erase the
+   ones without links.  If the disk has ever failed, we can't be sure of what's on it. */
+function unmount() {
+    for (const [ino, { links }] of exports.files) {
+        if (!links)
+            erase(ino);
+    }
+    fsync();
+    if (hasFailed)
+        throw new Error('the disk has failed, so it needs minfsck');
+    setClean(1);
+}
+},
+"memory.js": function (exports, require) {
+"use strict";
+/* memory: a disk in memory. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.MemoryBackend = void 0;
+const backend_1 = require("backend.js");
+class MemoryBackend {
+    data;
+    constructor(data) {
+        this.data = data;
+    }
+    getmetadata() {
+        return { nblocks: this.data.length / backend_1.BLOCK };
+    }
+    read(blockno) {
+        return [0, Buffer.from(this.data.subarray(blockno * backend_1.BLOCK, (blockno + 1) * backend_1.BLOCK))];
+    }
+    write(blockno, data) {
+        data.copy(this.data, blockno * backend_1.BLOCK, 0, backend_1.BLOCK);
+        return 0;
+    }
+    flush() {
+        return 0;
+    }
+}
+exports.MemoryBackend = MemoryBackend;
+},
+"repair.js": function (exports, require) {
+"use strict";
+/* repair: turn whatever is on a disk into a filesystem that we can use.
+
+   This can lose data, but not from files that have nothing wrong with them.  If one
+   of those has lost its name, it gets one in a directory called lost+found. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.repair = repair;
+const backend_1 = require("backend.js");
+const filesystem_1 = require("filesystem.js");
+const TYPES = [1, 2, 4, 6, 8, 10, 12], // what the top bits of a mode can be
+FILENAME = /^(?!\.\.?$)[^\0/]+$/;
+let report, owner; // the uid and gid for anything we have to make up
+function isInode(data, ino) {
+    const type = data.readUInt32LE(filesystem_1.MODE) >>> 12, isPossible = ino == filesystem_1.ROOT ? type == filesystem_1.S_IFDIR >> 12 : TYPES.includes(type);
+    return isPossible && (0, filesystem_1.u64)(data, filesystem_1.INO) == ino && (0, filesystem_1.u64)(data, filesystem_1.SIZE) <= filesystem_1.MAX_SIZE;
+}
+/* Decide whether to believe the owner table when it says that block b of the disk
+   is block n of a file.  If not, erase that.  Block 0 is a superblock. */
+function checkOwner(ino, n, b) {
+    const file = filesystem_1.files.get(ino), isTaken = file && (0, filesystem_1.locate)(file.extents, n) > 0;
+    if (b > 0 && ino < filesystem_1.table && (n == 0) == (b == ino) && !isTaken)
+        return true;
+    report(`block ${b} can't be block ${n} of inode ${ino}`);
+    (0, filesystem_1.setOwners)(b, 1, 0, 0);
+    return false;
+}
+/* Make sure that a file has an inode, and nothing past its end. */
+function checkInode(ino) {
+    const file = filesystem_1.files.get(ino);
+    if (!(0, filesystem_1.locate)(file.extents, 0)) {
+        report(`inode ${ino} wasn't marked as one`);
+        if (!(0, filesystem_1.isFree)(ino)) { // so it's part of another file now
+            (0, filesystem_1.release)(ino, 0);
+            filesystem_1.files.delete(ino);
+            return;
+        }
+        (0, filesystem_1.take)(ino, { n: 0, b: ino, count: 1 });
+    }
+    let inode = (0, filesystem_1.readBlock)(ino);
+    if (!isInode(inode, ino)) {
+        report(`inode ${ino} was missing`);
+        inode = (0, filesystem_1.makeInode)(ino, ...owner, ino == filesystem_1.ROOT ? filesystem_1.S_IFDIR | 0o700 : filesystem_1.S_IFREG | 0o600);
+        inode.writeBigUInt64LE(BigInt((0, filesystem_1.fullSize)(file)), filesystem_1.SIZE);
+        (0, filesystem_1.writeBlock)(ino, inode);
+    }
+    const size = (0, filesystem_1.u64)(inode, filesystem_1.SIZE), b = size % backend_1.BLOCK ? (0, filesystem_1.locate)(file.extents, Math.ceil(size / backend_1.BLOCK)) : 0, rest = b ? (0, filesystem_1.readBlock)(b).subarray(size % backend_1.BLOCK) : filesystem_1.EMPTY;
+    if ((0, filesystem_1.fullSize)(file) >= size + backend_1.BLOCK || rest.some((byte) => byte > 0)) {
+        report(`inode ${ino} had something past its end`);
+        (0, filesystem_1.trim)(ino, size);
+    }
+    /* A directory can't have holes at the end.  We count the links to it later. */
+    file.isDirectory = (inode.readUInt32LE(filesystem_1.MODE) & filesystem_1.S_IFMT) == filesystem_1.S_IFDIR;
+    file.links = 0;
+    if (file.isDirectory && (size % filesystem_1.ENTRY || size > (0, filesystem_1.fullSize)(file))) {
+        report(`directory ${ino} had the wrong size`);
+        inode.writeBigUInt64LE(BigInt((0, filesystem_1.fullSize)(file)), filesystem_1.SIZE);
+        (0, filesystem_1.writeBlock)(ino, inode);
+    }
+}
+/* See if a directory is inside another, or is the same one. */
+function isInside(dir, top) {
+    while (dir && dir != top && dir != filesystem_1.ROOT)
+        dir = filesystem_1.files.get(dir).parent;
+    return dir == top;
+}
+/* Count the links in a directory.  Erase any entries that are no use, or that would
+   put a directory in two places, or inside itself. */
+function checkEntries(dir) {
+    const names = new Set();
+    for (const { at, ino, name } of (0, filesystem_1.entries)(dir)) {
+        const file = filesystem_1.files.get(ino), isElsewhere = file?.isDirectory && (file.parent > 0 || isInside(dir, ino));
+        if (FILENAME.test(name) && !names.has(name) && file && !isElsewhere) {
+            names.add(name);
+            (0, filesystem_1.changeLinks)(dir, ino, 1);
+            continue;
+        }
+        report(`directory ${dir} had a bad entry, "${name}", for inode ${ino}`);
+        (0, filesystem_1.patch)((0, filesystem_1.locate)(filesystem_1.files.get(dir).extents, 1 + Math.floor(at / backend_1.BLOCK)), at % backend_1.BLOCK, Buffer.alloc(filesystem_1.ENTRY));
+    }
+}
+function lostAndFound() {
+    for (let name = 'lost+found';; name += '_') {
+        if (!(0, filesystem_1.find)(filesystem_1.ROOT, name))
+            (0, filesystem_1.create)(filesystem_1.ROOT, name, owner[0], filesystem_1.S_IFDIR | 0o700, 0, filesystem_1.EMPTY);
+        const { ino } = (0, filesystem_1.find)(filesystem_1.ROOT, name);
+        if (filesystem_1.files.get(ino).isDirectory)
+            return ino;
+    }
+}
+/* Give a file a name in lost+found, if there's room for one. */
+function rescue(ino) {
+    let name = String(ino);
+    try {
+        const dir = lostAndFound();
+        while ((0, filesystem_1.find)(dir, name))
+            name += '_';
+        (0, filesystem_1.setEntry)(dir, (0, filesystem_1.vacancy)(dir, name), ino, name);
+        (0, filesystem_1.changeLinks)(dir, ino, 1);
+        report(`inode ${ino} had no name, so it's in lost+found now`);
+    }
+    catch (e) {
+        if (e != filesystem_1.ENOSPC)
+            throw e;
+        report(`inode ${ino} has no name, and there's no room for it in lost+found`);
+    }
+}
+function repair(disk, size, onProblem, uid, gid) {
+    report = onProblem;
+    owner = [uid, gid];
+    (0, filesystem_1.attach)(disk, size);
+    (0, filesystem_1.setOwners)(filesystem_1.ROOT, 1, filesystem_1.ROOT, 0);
+    (0, filesystem_1.readOwners)(checkOwner);
+    for (const ino of filesystem_1.files.keys())
+        checkInode(ino);
+    const root = filesystem_1.files.get(filesystem_1.ROOT);
+    root.parent = filesystem_1.ROOT;
+    root.links = 2; // for its entries for . and ..
+    for (const [ino, { isDirectory }] of filesystem_1.files) {
+        if (isDirectory)
+            checkEntries(ino);
+    }
+    /* If a file has no name, and its inode says it has no links, it was still open
+       after it was removed.  Otherwise, its name has got lost. */
+    for (const [ino, file] of filesystem_1.files) {
+        if (file.isDirectory ? file.parent : file.links)
+            continue;
+        const isEmpty = file.isDirectory ? (0, filesystem_1.entries)(ino).next().done : !(0, filesystem_1.fullSize)(file), wasRemoved = !file.isDirectory && !(0, filesystem_1.readBlock)(ino).readUInt32LE(filesystem_1.NLINK);
+        if (isEmpty || wasRemoved) {
+            (0, filesystem_1.erase)(ino);
+        }
+        else {
+            rescue(ino);
+        }
+    }
+    for (const [ino, { links, parent }] of filesystem_1.files) {
+        const inode = (0, filesystem_1.readBlock)(ino), isRight = inode.readUInt32LE(filesystem_1.NLINK) == links && inode.readUInt32LE(filesystem_1.PARENT) == parent;
+        if (links && !isRight)
+            (0, filesystem_1.writeInode)(ino, inode);
+    }
+    (0, filesystem_1.setClean)(1);
+}
+},
+"web/devices.js": function (exports, require) {
+"use strict";
+/* devices: what's in /dev. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.makeDevices = makeDevices;
+const backend_1 = require("backend.js");
+const filesystem_1 = require("filesystem.js");
+const process_1 = require("web/process.js");
+const kernel_1 = require("web/kernel.js");
+/* The disk itself, underneath the filesystem.  Writing to it can damage that, and we
+   don't stop you. */
+function rawDisk(disk) {
+    const { nblocks } = disk.getmetadata();
+    function readBlock(b) {
+        const [status, block] = disk.read(b);
+        if (status)
+            throw new kernel_1.SystemError(filesystem_1.EIO);
+        return block;
+    }
+    return {
+        read(at, size) {
+            const parts = [], start = at % backend_1.BLOCK;
+            for (let b = Math.floor(at / backend_1.BLOCK); b < nblocks && b * backend_1.BLOCK < at + size; b++)
+                parts.push(readBlock(b));
+            return Buffer.concat(parts).subarray(start, start + size);
+        },
+        write(at, data) {
+            const b = Math.floor(at / backend_1.BLOCK), start = at % backend_1.BLOCK, some = data.subarray(0, backend_1.BLOCK - start);
+            if (b >= nblocks)
+                throw new kernel_1.SystemError(filesystem_1.ENOSPC);
+            const block = readBlock(b);
+            block.set(some, start);
+            if (disk.write(b, block))
+                throw new kernel_1.SystemError(filesystem_1.EIO);
+            return some.length;
+        },
+    };
+}
+/* Connect the devices, and make files for any that don't have one.  The numbers are
+   Linux's, except that it doesn't have anything for IndexedDB, so that has one that's
+   for experiments. */
+function makeDevices(disk) {
+    const write = (_, { length }) => length, // but forget it
+    empty = { read: () => new Uint8Array(0), write }, zeros = { read: (_, size) => new Uint8Array(size), write };
+    const devices = [
+        ['null', kernel_1.S_IFCHR | 0o666, 0x103, empty],
+        ['zero', kernel_1.S_IFCHR | 0o666, 0x105, zeros],
+        ['indexeddb', kernel_1.S_IFBLK | 0o600, 0xf000, rawDisk(disk)],
+    ];
+    if (!(0, process_1.look)('/dev'))
+        (0, kernel_1.mkdir)('/dev');
+    for (const [name, mode, rdev, device] of devices) {
+        (0, kernel_1.addDevice)(rdev, device);
+        if (!(0, process_1.look)(`/dev/${name}`))
+            (0, kernel_1.mknod)(`/dev/${name}`, mode, rdev);
+    }
+}
+},
+"web/process.js": function (exports, require) {
+"use strict";
+/* process: what the shell's commands have to work with. */
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.Stop = exports.Failure = exports.NEWLINE = exports.PART = void 0;
+exports.attempt = attempt;
+exports.parseOptions = parseOptions;
+exports.readFile = readFile;
+exports.readParts = readParts;
+exports.splitLines = splitLines;
+exports.decode = decode;
+exports.wildcards = wildcards;
+exports.humanSize = humanSize;
+exports.join = join;
+exports.basename = basename;
+exports.look = look;
+exports.tree = tree;
+const filesystem_1 = require("filesystem.js");
+const kernel = __importStar(require("web/kernel.js"));
+/* How much to read or write at once, in bytes: as much as a pipe in Linux holds. */
+exports.PART = 65536;
+exports.NEWLINE = 10;
+/* An error that makes a command give up. */
+class Failure extends Error {
+}
+exports.Failure = Failure;
+/* What makes a command stop without saying anything: Control-C, or when nothing's going
+   to read any more of its output.  Unix has signals for these. */
+class Stop extends Error {
+    status;
+    constructor(status) {
+        super('stopped');
+        this.status = status;
+    }
+}
+exports.Stop = Stop;
+/* Do something with a file.  If that fails, say so, and carry on.  Return whether it
+   worked. */
+async function attempt(p, what, action) {
+    await p.pause();
+    try {
+        await action();
+        return true;
+    }
+    catch (e) {
+        if (!(e instanceof kernel.SystemError || e instanceof Failure))
+            throw e;
+        p.complain(`${what}: ${e.message}`);
+        return false;
+    }
+}
+/* Separate a command's options from its other arguments.  Each option is one of
+   `letters`. */
+function parseOptions({ args }, letters) {
+    const options = new Set(), end = args.indexOf('--'), isOption = (arg, i) => /^-./.test(arg) && (end < 0 || i < end);
+    for (const letter of args.filter(isOption).flatMap((arg) => [...arg.slice(1)])) {
+        if (!letters.includes(letter))
+            throw new Failure(`invalid option -- '${letter}'`);
+        options.add(letter);
+    }
+    return [options, args.filter((arg, i) => i != end && !isOption(arg, i))];
+}
+/* Generate the parts of a file. */
+async function* readFile(p, path) {
+    const file = kernel.open(path, 'read');
+    try {
+        for (let part = kernel.read(file, exports.PART); part.length; part = kernel.read(file, exports.PART)) {
+            yield part;
+            await p.pause();
+        }
+    }
+    finally {
+        kernel.close(file);
+    }
+}
+/* Generate the parts of a file, or of the command's input if it's called -. */
+async function* readParts(p, path) {
+    if (path != '-')
+        return yield* readFile(p, path);
+    for (let part = await p.read(); part; part = await p.read())
+        yield part;
+}
+/* Generate the lines in some parts of a file.  Each has its newline, unless the last
+   one has none. */
+async function* splitLines(parts) {
+    let line = []; // what there is so far of the one we're in
+    for await (const part of parts) {
+        let start = 0;
+        for (let end = part.indexOf(exports.NEWLINE); end >= 0; end = part.indexOf(exports.NEWLINE, start)) {
+            yield Buffer.concat([...line, part.subarray(start, end + 1)]);
+            line = [];
+            start = end + 1;
+        }
+        if (start < part.length)
+            line.push(part.subarray(start));
+    }
+    if (line.length)
+        yield Buffer.concat(line);
+}
+/* Decode a line, without its newline. */
+function decode(line) {
+    return new TextDecoder().decode(line).replace(/\n$/, '');
+}
+/* Make a regular expression from a pattern with wildcards, where a backslash makes the
+   next character an ordinary one. */
+function wildcards(pattern) {
+    const token = /\\([^])|(\*)|(\?)|\[([!^]?)((?:\\[^]|[^\\\]])+)\]|[^]/g, plain = (text) => text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&'), set = (text) => text.replace(/\\([^])/g, '$1').replace(/[\\[\]^]/g, '\\$&');
+    const source = pattern.replace(token, (whole, quoted, star, question, not, members) => {
+        if (star)
+            return '.*';
+        if (question)
+            return '.';
+        return members ? `[${not && '^'}${set(members)}]` : plain(quoted ?? whole);
+    });
+    return new RegExp(`^${source}$`, 's');
+}
+/* Show something's size in as few characters as possible, rounding up. */
+function humanSize(bytes) {
+    let size = bytes;
+    for (const unit of ['', 'K', 'M', 'G']) {
+        const tenths = Math.ceil(size * 10) / 10;
+        if (unit && tenths < 10)
+            return tenths.toFixed(1) + unit;
+        if (Math.ceil(size) < 1024)
+            return Math.ceil(size) + unit;
+        size /= 1024;
+    }
+    return `${Math.ceil(size)}T`;
+}
+/* Join a name to a directory's pathname. */
+function join(dir, name) {
+    return dir.endsWith('/') ? dir + name : `${dir}/${name}`;
+}
+/* Get the last part of a pathname. */
+function basename(path) {
+    return path.replace(/\/+$/, '').replace(/^[^]*\//, '') || '/';
+}
+/* Get a file's status, or undefined if there isn't one.  This doesn't follow symlinks
+   unless you say to, and then there might be a loop. */
+function look(path, isFollowing = false) {
+    try {
+        return kernel.stat(path, isFollowing);
+    }
+    catch (e) {
+        const isMissing = e instanceof kernel.SystemError && [filesystem_1.ENOENT, kernel.ENOTDIR].includes(e.errno);
+        if (isMissing || isFollowing && e instanceof kernel.SystemError)
+            return undefined;
+        throw e;
+    }
+}
+/* Generate the pathnames of a file and, if it's a directory, everything in it.  It can
+   follow a symlink to start with, but not after that. */
+function* tree(path, isFollowing = false) {
+    yield path;
+    if (!kernel.isDirectory(kernel.stat(path, isFollowing)))
+        return;
+    for (const name of kernel.readdir(path))
+        yield* tree(join(path, name));
+}
+},
+"web/kernel.js": function (exports, require) {
+"use strict";
+/* kernel: enough of a Unix kernel to use the filesystem without Linux.
+
+   These are system calls, which turn pathnames into requests for the filesystem.
+   The only user is root, who doesn't need permission for anything. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.SystemError = exports.UMASK = exports.S_IFBLK = exports.S_IFCHR = exports.ENOTDIR = void 0;
+exports.reboot = reboot;
+exports.isDirectory = isDirectory;
+exports.isSymlink = isSymlink;
+exports.isOrdinary = isOrdinary;
+exports.isWithin = isWithin;
+exports.stat = stat;
+exports.readdir = readdir;
+exports.mkdir = mkdir;
+exports.mknod = mknod;
+exports.addDevice = addDevice;
+exports.rmdir = rmdir;
+exports.unlink = unlink;
+exports.isSamePlace = isSamePlace;
+exports.rename = rename;
+exports.link = link;
+exports.symlink = symlink;
+exports.readlink = readlink;
+exports.chmod = chmod;
+exports.chown = chown;
+exports.utimes = utimes;
+exports.open = open;
+exports.read = read;
+exports.write = write;
+exports.truncate = truncate;
+exports.close = close;
+exports.chdir = chdir;
+exports.getcwd = getcwd;
+exports.statfs = statfs;
+const filesystem_1 = require("filesystem.js");
+exports.ENOTDIR = 20, exports.S_IFCHR = 0o020000, exports.S_IFBLK = 0o060000;
+const EPERM = 1, ENXIO = 6, EBUSY = 16, EISDIR = 21, EINVAL = 22, ELOOP = 40, MAX_LINKS = 40; // how many symlinks to follow
+/* The permissions that nothing new gets. */
+exports.UMASK = 0o022;
+const MESSAGES = new Map([
+    [EPERM, 'Operation not permitted'],
+    [filesystem_1.ENOENT, 'No such file or directory'],
+    [filesystem_1.EIO, 'Input/output error'],
+    [ENXIO, 'No such device or address'],
+    [EBUSY, 'Device or resource busy'],
+    [filesystem_1.EEXIST, 'File exists'],
+    [exports.ENOTDIR, 'Not a directory'],
+    [EISDIR, 'Is a directory'],
+    [EINVAL, 'Invalid argument'],
+    [filesystem_1.EFBIG, 'File too large'],
+    [filesystem_1.ENOSPC, 'No space left on device'],
+    [filesystem_1.ENAMETOOLONG, 'File name too long'],
+    [filesystem_1.ENOTEMPTY, 'Directory not empty'],
+    [ELOOP, 'Too many levels of symbolic links'],
+]);
+class SystemError extends Error {
+    errno;
+    constructor(errno) {
+        super(MESSAGES.get(errno) ?? `Error ${errno}`);
+        this.errno = errno;
+    }
+}
+exports.SystemError = SystemError;
+/* The filesystem doesn't erase a removed file until we've forgotten it as many times
+   as we've looked it up, so we have to count that. */
+const lookups = new Map(), devices = new Map(), encoder = new TextEncoder(), decoder = new TextDecoder();
+let cwd = filesystem_1.ROOT, opened = []; // inode numbers, once for each time
+/* Forget everything, when there's a different disk. */
+function reboot() {
+    lookups.clear();
+    cwd = filesystem_1.ROOT;
+    opened = [];
+}
+/* Send a request.  Its body has numbers as 32-bit integers, and strings terminated by
+   nulls.  Return the body of the reply. */
+function ask(opcode, node, ...fields) {
+    const body = Buffer.concat(fields.map((field) => {
+        if (typeof field == 'number')
+            return new Uint8Array(Uint32Array.of(field).buffer);
+        return typeof field == 'string' ? encoder.encode(`${field}\0`) : field;
+    }));
+    const header = Uint32Array.of(40 + body.length, opcode, 0, 0, node, 0, 0, 0, 0, 0), reply = (0, filesystem_1.respond)(Buffer.concat([new Uint8Array(header.buffer), body])), errno = reply.length ? -reply.readInt32LE(4) : 0;
+    if (errno)
+        throw new SystemError(errno);
+    return reply.subarray(16);
+}
+/* Get the inode number from a reply that tells us about a file, which counts as
+   looking it up. */
+function meet(reply) {
+    const ino = reply.readUInt32LE(0);
+    lookups.set(ino, 1 + (lookups.get(ino) ?? 0));
+    return ino;
+}
+/* Forget a file if it's been removed and we aren't using it. */
+function abandon(ino) {
+    if (ino == cwd || opened.includes(ino) || fstat(ino).nlink)
+        return;
+    ask(2, ino, lookups.get(ino), 0);
+    lookups.delete(ino);
+}
+function find(dir, name) {
+    try {
+        return meet(ask(1, dir, name));
+    }
+    catch (e) {
+        if (e instanceof SystemError && e.errno == filesystem_1.ENOENT)
+            return 0;
+        throw e;
+    }
+}
+function fstat(ino) {
+    const attr = ask(3, ino, new Uint8Array(16)).subarray(16, 16 + filesystem_1.ATTR_SIZE), [atime, mtime, ctime] = [0, 1, 2].map((i) => (0, filesystem_1.u64)(attr, filesystem_1.SECONDS + 8 * i) * 1000 + attr.readUInt32LE(filesystem_1.NANOSECONDS + 4 * i) / 1e6);
+    return {
+        ino: (0, filesystem_1.u64)(attr, filesystem_1.INO),
+        mode: attr.readUInt32LE(filesystem_1.MODE),
+        nlink: attr.readUInt32LE(filesystem_1.NLINK),
+        uid: attr.readUInt32LE(filesystem_1.UID),
+        gid: attr.readUInt32LE(filesystem_1.GID),
+        rdev: attr.readUInt32LE(filesystem_1.RDEV),
+        size: (0, filesystem_1.u64)(attr, filesystem_1.SIZE),
+        blocks: (0, filesystem_1.u64)(attr, filesystem_1.BLOCKS),
+        atime,
+        mtime,
+        ctime,
+    };
+}
+function isDirectory({ mode }) {
+    return (mode & filesystem_1.S_IFMT) == filesystem_1.S_IFDIR;
+}
+function isSymlink({ mode }) {
+    return (mode & filesystem_1.S_IFMT) == filesystem_1.S_IFLNK;
+}
+function isOrdinary({ mode }) {
+    return (mode & filesystem_1.S_IFMT) == filesystem_1.S_IFREG;
+}
+/* List a directory, as pairs of names and inode numbers, starting with . and .. */
+function list(dir) {
+    const found = [];
+    let next = 0; // the offset to go on from
+    for (;;) {
+        const dirents = ask(28, dir, 0, 0, next, 0, 4096, 0, 0, 0, 0, 0);
+        if (!dirents.length)
+            return found;
+        for (let at = 0; at < dirents.length;) {
+            const length = dirents.readUInt32LE(at + 16), name = decoder.decode(dirents.subarray(at + 24, at + 24 + length));
+            found.push([name, (0, filesystem_1.u64)(dirents, at)]);
+            next = (0, filesystem_1.u64)(dirents, at + 8);
+            at += 24 + 8 * Math.ceil(length / 8);
+        }
+    }
+}
+/* Get a directory's parent.  If the directory's been removed, that might have been
+   too. */
+function parent(dir) {
+    if (!fstat(dir).nlink)
+        throw new SystemError(filesystem_1.ENOENT);
+    return list(dir)[1][1];
+}
+/* See whether a directory is inside another, or is the same one. */
+function isInside(dir, top) {
+    while (dir != top && dir != filesystem_1.ROOT)
+        dir = parent(dir);
+    return dir == top;
+}
+/* See whether a pathname leads, or would lead, to something inside a directory. */
+function isWithin(path, top) {
+    return isInside(walk(path, false).dir, walk(top, true).ino);
+}
+/* Follow a pathname.  If it leads to a symlink, `isFollowing` says whether to follow
+   that too. */
+function walk(path, isFollowing) {
+    const rest = path.split('/').reverse();
+    let place = { dir: filesystem_1.ROOT, name: '', ino: path.startsWith('/') ? filesystem_1.ROOT : cwd }, links = 0;
+    if (!path)
+        throw new SystemError(filesystem_1.ENOENT);
+    while (rest.length) {
+        const name = rest.pop(), isLast = rest.every((x) => !x), dir = place.ino;
+        if (!name && !dir && isLast)
+            return { ...place, hasSlash: true };
+        if (!dir)
+            throw new SystemError(filesystem_1.ENOENT);
+        if (!isDirectory(fstat(dir)))
+            throw new SystemError(exports.ENOTDIR);
+        if (!name)
+            continue;
+        if (name == '.' || name == '..') {
+            place = { dir, name: '', ino: name == '.' ? dir : parent(dir) };
+            continue;
+        }
+        place = { dir, name, ino: find(dir, name) };
+        if (!place.ino || !isSymlink(fstat(place.ino)) || isLast && !isFollowing)
+            continue;
+        if (++links > MAX_LINKS)
+            throw new SystemError(ELOOP);
+        const target = decoder.decode(ask(5, place.ino));
+        rest.push(...target.split('/').reverse());
+        place = { dir, name: '', ino: target.startsWith('/') ? filesystem_1.ROOT : dir };
+    }
+    return place;
+}
+/* Find something that has to be there. */
+function existing(path, isFollowing) {
+    const place = walk(path, isFollowing);
+    if (!place.ino)
+        throw new SystemError(filesystem_1.ENOENT);
+    return place;
+}
+/* Find a place for something new.  It can't be in a directory that's been removed, and
+   if there's a slash after its name, it has to be a directory. */
+function vacancy(path, isNewDirectory, isFollowing = false) {
+    const place = walk(path, isFollowing), isMissing = place.hasSlash && !isNewDirectory || !fstat(place.dir).nlink;
+    if (place.ino)
+        throw new SystemError(filesystem_1.EEXIST);
+    if (isMissing)
+        throw new SystemError(filesystem_1.ENOENT);
+    return place;
+}
+function stat(path, isFollowing = true) {
+    return fstat(existing(path, isFollowing || path.endsWith('/')).ino);
+}
+/* Get the names in a directory, without . and .. */
+function readdir(path) {
+    const { ino } = existing(path, true);
+    if (!isDirectory(fstat(ino)))
+        throw new SystemError(exports.ENOTDIR);
+    return list(ino).slice(2).map(([name]) => name);
+}
+function mkdir(path, mode = 0o777) {
+    const { dir, name } = vacancy(path, true);
+    meet(ask(9, dir, mode & ~exports.UMASK, exports.UMASK, name));
+}
+/* Make any other kind of file.  The mode says which kind. */
+function mknod(path, mode, rdev, isFollowing = false) {
+    const { dir, name } = vacancy(path, false, isFollowing);
+    return meet(ask(8, dir, mode, rdev, exports.UMASK, 0, name));
+}
+/* Connect a device to its device files. */
+function addDevice(rdev, device) {
+    devices.set(rdev, device);
+}
+function rmdir(path) {
+    const { dir, name, ino } = existing(path, false);
+    if (!isDirectory(fstat(ino)))
+        throw new SystemError(exports.ENOTDIR);
+    if (!name)
+        throw new SystemError(EINVAL);
+    ask(11, dir, name);
+    abandon(ino);
+}
+function unlink(path) {
+    const { dir, name, ino } = existing(path, false);
+    if (isDirectory(fstat(ino)))
+        throw new SystemError(EISDIR);
+    ask(10, dir, name);
+    abandon(ino);
+}
+/* See whether two pathnames lead to the same directory entry. */
+function isSamePlace(path, path2) {
+    const [x, y] = [walk(path, false), walk(path2, false)];
+    return x.dir == y.dir && x.name == y.name;
+}
+function rename(from, to) {
+    const source = existing(from, false), target = walk(to, false), isMovingDirectory = isDirectory(fstat(source.ino)), isReplacingDirectory = target.ino && isDirectory(fstat(target.ino));
+    if (!source.name || !target.name)
+        throw new SystemError(EBUSY);
+    if (source.ino == target.ino)
+        return;
+    if (isMovingDirectory && isInside(target.dir, source.ino))
+        throw new SystemError(EINVAL);
+    if (target.ino && isReplacingDirectory != isMovingDirectory) {
+        throw new SystemError(isReplacingDirectory ? EISDIR : exports.ENOTDIR);
+    }
+    if (!target.ino)
+        vacancy(to, isMovingDirectory);
+    ask(12, source.dir, target.dir, 0, source.name, target.name);
+    if (target.ino)
+        abandon(target.ino);
+}
+function link(from, to) {
+    const { ino } = existing(from, false);
+    if (isDirectory(fstat(ino)))
+        throw new SystemError(EPERM);
+    const { dir, name } = vacancy(to, false);
+    meet(ask(13, dir, ino, 0, name));
+}
+function symlink(target, path) {
+    const { dir, name } = vacancy(path, false);
+    if (!target)
+        throw new SystemError(filesystem_1.ENOENT);
+    meet(ask(6, dir, name, target));
+}
+function readlink(path) {
+    const { ino } = existing(path, false);
+    if (!isSymlink(fstat(ino)))
+        throw new SystemError(EINVAL);
+    return decoder.decode(ask(5, ino));
+}
+/* Send a SETATTR.  Each of these changes only if there's a value for it. */
+function setattr(ino, { mode, uid, gid, size, time }) {
+    const isGiven = [mode, uid, gid, size, time, time].map((x) => x !== undefined), valid = isGiven.reduce((bits, is, i) => bits | Number(is) << i, 0), seconds = Math.floor((time ?? 0) / 1000), nanoseconds = (time ?? 0) % 1000 * 1e6;
+    ask(4, ino, valid, 0, 0, 0, size ?? 0, (size ?? 0) / 2 ** 32, 0, 0, seconds, 0, seconds, 0, 0, 0, nanoseconds, nanoseconds, 0, mode ?? 0, 0, uid ?? 0, gid ?? 0, 0);
+}
+function chmod(path, mode) {
+    const { ino } = existing(path, true);
+    setattr(ino, { mode: fstat(ino).mode & filesystem_1.S_IFMT | mode });
+}
+/* This also stops a program from being set-user-ID or set-group-ID. */
+function chown(path, isFollowing, uid, gid) {
+    const { ino } = existing(path, isFollowing), { mode } = fstat(ino), special = isDirectory(fstat(ino)) ? 0 : 0o4000 | (mode & 0o010 ? 0o2000 : 0);
+    setattr(ino, { mode: mode & ~special, uid, gid });
+}
+function utimes(path, time) {
+    setattr(existing(path, true).ino, { time });
+}
+/* Open a file.  If it's to write to it, or to append to it, this makes one if there
+   isn't one already. */
+function open(path, how, mode = 0o666) {
+    const place = walk(path, true);
+    if (!place.ino && how == 'read')
+        throw new SystemError(filesystem_1.ENOENT);
+    if (!place.ino && place.hasSlash)
+        throw new SystemError(EISDIR);
+    const ino = place.ino || mknod(path, filesystem_1.S_IFREG | mode & ~exports.UMASK, 0, true), stat = fstat(ino), isDevice = [exports.S_IFCHR, exports.S_IFBLK].includes(stat.mode & filesystem_1.S_IFMT), device = isDevice ? devices.get(stat.rdev) : undefined;
+    if (isDirectory(stat) && how != 'read')
+        throw new SystemError(EISDIR);
+    if (isDevice && !device)
+        throw new SystemError(ENXIO);
+    /* We don't read what's been added to it since then, or "cat x >> x" would never
+       stop. */
+    opened.push(ino);
+    return { ino, device, end: device ? Infinity : stat.size, isAppending: how == 'append', at: 0 };
+}
+/* Read some of a file.  This returns nothing at the end. */
+function read(file, size) {
+    const { ino, device, at, end } = file, some = Math.min(size, filesystem_1.MAX_IO, end - at);
+    if (isDirectory(fstat(ino)))
+        throw new SystemError(EISDIR);
+    const data = device ? device.read(at, some) : ask(15, ino, 0, 0, at, at / 2 ** 32, some, 0, 0, 0, 0, 0);
+    file.at += data.length;
+    return data;
+}
+function write(file, data) {
+    const { ino, device, isAppending } = file;
+    for (let done = 0; done < data.length;) {
+        const some = data.subarray(done, done + filesystem_1.MAX_IO), at = isAppending ? fstat(ino).size : file.at, written = device ? device.write(at, some) :
+            ask(16, ino, 0, 0, at, at / 2 ** 32, some.length, 0, 0, 0, 0, 0, some).readUInt32LE(0);
+        done += written;
+        file.at = at + written;
+    }
+}
+/* Make a file end somewhere else.  That does nothing to a device. */
+function truncate({ ino, device }, size) {
+    if (!device)
+        setattr(ino, { size });
+}
+function close({ ino }) {
+    opened.splice(opened.indexOf(ino), 1);
+    abandon(ino);
+}
+function chdir(path) {
+    const { ino } = existing(path, true), old = cwd;
+    if (!isDirectory(fstat(ino)))
+        throw new SystemError(exports.ENOTDIR);
+    cwd = ino;
+    abandon(old);
+}
+/* Find the current directory's pathname, by looking for it in its parent, and so
+   on. */
+function getcwd() {
+    const names = [];
+    for (let dir = cwd; dir != filesystem_1.ROOT; dir = parent(dir)) {
+        const entry = list(parent(dir)).slice(2).find(([, ino]) => ino == dir);
+        if (!entry)
+            throw new SystemError(filesystem_1.ENOENT);
+        names.unshift(entry[0]);
+    }
+    return `/${names.join('/')}`;
+}
+/* Get the size of the disk, and how much of it is free, in blocks. */
+function statfs() {
+    const reply = ask(17, filesystem_1.ROOT);
+    return [(0, filesystem_1.u64)(reply, 0), (0, filesystem_1.u64)(reply, 8)];
+}
+},
+"web/editor.js": function (exports, require) {
+"use strict";
+/* editor: the line that you're typing, and the keys for editing it.
+
+   They do what they do in GNU's readline.  We call them names like C-a for Control-A,
+   M-f for Alt-F, and Tab. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.LineEditor = void 0;
+exports.commonStart = commonStart;
+exports.inColumns = inColumns;
+/* How many killed pieces of text to keep, and how many characters one after another
+   count as a single change, which are both the same as in readline. */
+const MAX_KILLS = 10, MAX_TYPED = 20;
+/* What these keys do with the text before the cursor, or after it.  For M-b and M-f, only
+   letters and digits are parts of words. */
+const SPANS = new Map([
+    ['C-a', ['before', /^[^]*$/, 'move']],
+    ['C-b', ['before', /[^]?$/u, 'move']],
+    ['C-d', ['after', /^[^]?/u, 'delete']],
+    ['C-e', ['after', /^[^]*$/, 'move']],
+    ['C-f', ['after', /^[^]?/u, 'move']],
+    ['C-h', ['before', /[^]?$/u, 'delete']],
+    ['C-k', ['after', /^[^]*$/, 'kill']],
+    ['C-u', ['before', /^[^]*$/, 'kill']],
+    ['C-w', ['before', /\S*\s*$/, 'kill']],
+    ['Delete', ['after', /^[^]?/u, 'delete']],
+    ['M-b', ['before', /[\p{L}\p{N}]*[^\p{L}\p{N}]*$/u, 'move']],
+    ['M-f', ['after', /^[^\p{L}\p{N}]*[\p{L}\p{N}]*/u, 'move']],
+]);
+/* Find what two strings both start with. */
+function commonStart(x, y) {
+    let length = 0;
+    while (length < Math.min(x.length, y.length) && x[length] == y[length])
+        length++;
+    return x.slice(0, length);
+}
+/* Arrange names in as many columns as fit, going down each one before the next.  They
+   can have codes in them to change their color, which don't take up any room. */
+function inColumns(names, width) {
+    const size = (name) => name.replace(/\x1b\[[\d;]*m/g, '').length;
+    for (let height = 1;; height++) {
+        const columns = [];
+        for (let i = 0; i < names.length; i += height)
+            columns.push(names.slice(i, i + height));
+        const padded = columns.map((column) => {
+            const longest = Math.max(...column.map(size));
+            return column.map((name) => name + ' '.repeat(longest + 2 - size(name)));
+        });
+        const rows = (padded[0] ?? []).map((_, y) => padded.map((column) => column[y] ?? '').join('').trimEnd());
+        if (height >= names.length || rows.every((row) => size(row) <= width))
+            return rows;
+    }
+}
+class LineEditor {
+    screen;
+    prompt; // as in View
+    text = '';
+    at = 0;
+    changes = []; // what's been done to the text
+    lastKey = ''; // or nothing, if that was an ordinary character
+    give; // to whoever's waiting
+    syntax; // if it's for a command line
+    ready = []; // lines for whoever's next
+    isEnded = false; // and there won't be any more
+    history = ['']; // command lines, and then an empty one
+    drafts = new Map(); // new versions of them
+    entry = 0; // which of them we're editing
+    query; // what we're searching for in them
+    lastQuery = ''; // and what we were before that
+    isFound = true; // whether it's there
+    origin = { entry: 0, at: 0 }; // where we started from
+    recalled = 0; // which one M-. took a word from
+    kills = [];
+    yanked = 0; // which of those to yank
+    constructor(screen) {
+        this.screen = screen;
+    }
+    /* Get a line, as Terminal says. */
+    readLine(prompt, syntax) {
+        this.prompt = prompt;
+        this.syntax = syntax;
+        return new Promise((resolve) => {
+            this.give = resolve;
+            this.deliver();
+        });
+    }
+    /* Type or paste some text.  Each newline in it ends a line. */
+    type(text) {
+        if (this.query !== undefined)
+            return this.search(this.query + text, this.at);
+        this.insert(text, true);
+        this.lastKey = '';
+        const end = this.text.lastIndexOf('\n') + 1;
+        if (end) {
+            const [rest, at] = [this.text.slice(end), this.at - end];
+            this.ready = [...this.ready, ...this.text.slice(0, end).match(/[^\n]*\n/g)];
+            this.clear();
+            this.text = rest;
+            this.at = at;
+        }
+        this.deliver();
+    }
+    /* There won't be any more. */
+    end() {
+        this.isEnded = true;
+        this.deliver();
+    }
+    /* Keep up with the browser, which can also change the text and move the cursor. */
+    change(text, at) {
+        if (this.query !== undefined) {
+            if (text != this.query)
+                this.search(text, this.at);
+            return;
+        }
+        /* The cursor goes after whatever it's changed. */
+        if (text != this.text) {
+            const rest = this.text.endsWith(text.slice(at)) ? text.length - at : 0, end = this.text.length - rest, start = commonStart(this.text.slice(0, end), text.slice(0, text.length - rest)).length;
+            this.replace(start, end, text.slice(start, text.length - rest), true);
+            this.lastKey = '';
+        }
+        this.at = at;
+    }
+    /* Press a key.  Return whether it's one of ours. */
+    press(key) {
+        const { lastKey, query } = this, span = SPANS.get(key);
+        /* While searching, keys for anything else are for what we've found. */
+        if (query !== undefined) {
+            if (key == 'C-h') {
+                this.search(query.slice(0, -1), this.at);
+                return true;
+            }
+            /* If there's nothing to search for yet, use what we searched for last time. */
+            if (key == 'C-r') {
+                this.search(query || this.lastQuery, query ? this.at - 1 : this.at);
+                return true;
+            }
+            this.query = undefined;
+            if (key == 'C-g') {
+                this.go(this.origin.entry);
+                this.at = this.origin.at;
+            }
+            else {
+                this.lastQuery = query;
+            }
+        }
+        this.lastKey = key;
+        switch (key) {
+            case 'C-/':
+            case 'C-_': // which is what terminals call that
+                this.undo();
+                break;
+            case 'C-c':
+                this.screen.replace(`${this.prompt ?? ''}${this.text}^C\n`);
+                this.clear();
+                this.ready = [];
+                this.answer('');
+                break;
+            case 'C-d':
+                if (this.at < this.text.length || this.text && this.syntax) {
+                    this.apply(span, false);
+                    break;
+                }
+                /* Then it's the end of the input, or of a line that has no newline. */
+                this.ready.push(this.text || undefined);
+                this.clear();
+                this.deliver();
+                break;
+            case 'C-g':
+            case 'Escape':
+                break;
+            case 'C-n':
+                this.go(this.entry + 1);
+                break;
+            case 'C-p':
+                this.go(this.entry - 1);
+                break;
+            case 'C-r':
+                this.origin = { entry: this.entry, at: this.at };
+                this.search('', this.at);
+                break;
+            case 'C-y':
+                if (this.kills.length)
+                    this.insert(this.kills[this.yanked]);
+                break;
+            case 'M-.':
+                this.recall(lastKey == key);
+                break;
+            case 'M-y':
+                if (/^[CM]-y$/.test(lastKey))
+                    this.yankAnother();
+                break;
+            case 'Enter':
+                this.at = this.text.length;
+                this.type('\n');
+                break;
+            case 'Tab':
+                this.expand();
+                break;
+            default:
+                if (span)
+                    this.apply(span, SPANS.get(lastKey)?.[2] == 'kill');
+                this.draw();
+                return !!span;
+        }
+        this.draw();
+        return true;
+    }
+    view() {
+        const { prompt, text, at, query, isFound } = this, label = isFound ? '(reverse-i-search) ' : '(failed reverse-i-search) ';
+        if (query === undefined)
+            return { prompt, text, at, below: '' };
+        return { prompt: prompt === undefined ? undefined : label, text: query, at: query.length, below: text };
+    }
+    draw() {
+        this.screen.draw(this.view());
+    }
+    /* Start a new line.  Any old ones that have been changed go back to what they were. */
+    clear() {
+        this.text = '';
+        this.at = 0;
+        this.changes = [];
+        this.drafts.clear();
+        this.entry = this.history.length - 1;
+    }
+    /* If somebody's waiting, and there's a line for them, they can have it. */
+    deliver() {
+        if (this.give && (this.ready.length || this.isEnded)) {
+            const line = this.ready.shift();
+            this.screen.replace(`${this.prompt}${line ?? ''}`);
+            if (this.syntax && line?.trim()) {
+                this.history.splice(-1, 0, line.replace(/\n$/, ''));
+                this.entry = this.history.length - 1;
+            }
+            this.answer(line);
+        }
+        this.draw();
+    }
+    answer(line) {
+        const { give } = this;
+        this.prompt = this.give = undefined;
+        give?.(line);
+    }
+    line(entry) {
+        return this.drafts.get(entry)?.[0] ?? this.history[entry];
+    }
+    /* Go to another line in the history. */
+    go(entry) {
+        if (entry == this.entry || entry < 0 || entry >= this.history.length)
+            return;
+        this.drafts.set(this.entry, [this.text, this.changes]);
+        [this.text, this.changes] = this.drafts.get(entry) ?? [this.history[entry], []];
+        this.entry = entry;
+        this.at = this.text.length;
+    }
+    /* Find some text, going back from somewhere in this line, and then through the
+       history.  If it's not there, stay where we are.  Once we've found a line, this skips
+       any others that are the same. */
+    search(query, start) {
+        let entry = this.entry, at = this.text.slice(0, start + query.length).lastIndexOf(query);
+        while (at < 0 && entry > 0) {
+            const line = this.line(--entry);
+            if (!this.query || line != this.text)
+                at = line.lastIndexOf(query);
+        }
+        this.query = query;
+        this.isFound = at >= 0;
+        if (this.isFound) {
+            this.go(entry);
+            this.at = at;
+        }
+        this.draw();
+    }
+    /* Replace some text, and leave the cursor after that. */
+    replace(start, end, text, isTyped = false) {
+        const last = this.changes[this.changes.length - 1], isInserted = isTyped && start == end;
+        if (isInserted && last?.isInserted && last.end == start && end - last.start < MAX_TYPED) {
+            last.end += text.length;
+        }
+        else {
+            this.changes.push({ start, end: start + text.length, old: this.text.slice(start, end), isInserted });
+        }
+        this.text = this.text.slice(0, start) + text + this.text.slice(end);
+        this.at = start + text.length;
+    }
+    insert(text, isTyped = false) {
+        if (text)
+            this.replace(this.at, this.at, text, isTyped);
+    }
+    undo() {
+        const change = this.changes.pop();
+        if (!change)
+            return;
+        this.replace(change.start, change.end, change.old);
+        this.changes.pop(); // because we don't undo undoing
+    }
+    /* Move past some text, or delete it.  We keep what's killed so that we can yank it,
+       together with whatever was killed just before that. */
+    apply([side, pattern, action], isAfterKill) {
+        const isBefore = side == 'before', [piece] = pattern.exec(isBefore ? this.text.slice(0, this.at) : this.text.slice(this.at)), start = isBefore ? this.at - piece.length : this.at, end = start + piece.length;
+        if (action == 'move') {
+            this.at = isBefore ? start : end;
+            return;
+        }
+        if (!piece) {
+            this.lastKey = ''; // so the next kill is a separate one
+            return;
+        }
+        if (action == 'kill') {
+            const last = isAfterKill ? this.kills.pop() ?? '' : '';
+            this.kills.push(isBefore ? piece + last : last + piece);
+            if (this.kills.length > MAX_KILLS)
+                this.kills.shift();
+            this.yanked = this.kills.length - 1;
+        }
+        this.replace(start, end, '');
+    }
+    /* Replace what we've just yanked with what was killed before that. */
+    yankAnother() {
+        const old = this.kills[this.yanked] ?? '';
+        if (!old || !this.text.slice(0, this.at).endsWith(old))
+            return;
+        this.yanked = (this.yanked || this.kills.length) - 1;
+        this.replace(this.at - old.length, this.at, '');
+        this.insert(this.kills[this.yanked]);
+    }
+    /* Insert the last word of the line before this one or, if we've just done that, replace
+       it with the last word of the line before that. */
+    recall(isAgain) {
+        const lastWord = (entry) => entry < 0 ? '' : this.syntax?.lastWord(this.line(entry)) ?? '';
+        if (isAgain && lastWord(this.recalled))
+            this.undo();
+        this.recalled = Math.max(-1, (isAgain ? this.recalled : this.entry) - 1);
+        this.insert(lastWord(this.recalled));
+    }
+    /* Complete the last word before the cursor.  If it could be several things, show
+       them.  If this isn't a command line, the Tab key is just another character. */
+    expand() {
+        const [addition, choices] = this.syntax?.complete(this.text.slice(0, this.at)) ?? ['\t', []];
+        if (!addition && choices.length > 1) {
+            const rows = inColumns(choices, this.screen.columns);
+            this.screen.replace([`${this.prompt ?? ''}${this.text}`, ...rows, ''].join('\n'));
+        }
+        this.insert(addition);
+    }
+}
+exports.LineEditor = LineEditor;
+},
+"web/idb.js": function (exports, require) {
+"use strict";
+/* idb: a disk in the browser's IndexedDB.
+
+   The filesystem needs an answer at once whenever it reads or writes a block, but
+   IndexedDB can only answer later.  So this keeps the whole disk in memory, and
+   flush() can't do anything.  Instead, save() writes every block that's changed.  It
+   does that in one transaction, so even if the browser dies, the database has what
+   was on the disk at one save() or another, and nothing in between. */
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.IndexedDBBackend = void 0;
+const backend_1 = require("backend.js");
+const memory_1 = require("memory.js");
+const STORE = 'blocks'; // by block number, except for blocks of zeros
+/* Wait for a request to IndexedDB. */
+function finish(request) {
+    return new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+}
+class IndexedDBBackend extends memory_1.MemoryBackend {
+    db;
+    changed = new Set();
+    constructor(data, db) {
+        super(data);
+        this.db = db;
+    }
+    /* Open a disk, or make one.  Two pages can't use it at once, because each would have
+       a copy of its own in memory.  So this takes it away from any other page that has
+       it, by asking for a newer version of the database, and that calls onLoss(). */
+    static async open(name, nblocks, onLoss) {
+        const opening = indexedDB.open(name, Date.now());
+        opening.onupgradeneeded = () => {
+            const { result: db } = opening;
+            if (!db.objectStoreNames.contains(STORE))
+                db.createObjectStore(STORE);
+        };
+        const db = await finish(opening), store = db.transaction(STORE).objectStore(STORE), [keys, blocks] = await Promise.all([finish(store.getAllKeys()), finish(store.getAll())]), data = Buffer.alloc(nblocks * backend_1.BLOCK);
+        for (const [i, b] of keys.entries())
+            data.set(blocks[i], Number(b) * backend_1.BLOCK);
+        db.onversionchange = () => {
+            db.close();
+            onLoss();
+        };
+        return new IndexedDBBackend(data, db);
+    }
+    write(blockno, data) {
+        this.changed.add(blockno);
+        return super.write(blockno, data);
+    }
+    /* Put everything that's changed in the database, and wait until it's safe. */
+    async save() {
+        const transaction = this.db.transaction(STORE, 'readwrite', { durability: 'strict' }), store = transaction.objectStore(STORE);
+        for (const b of this.changed) {
+            const [, block] = this.read(b);
+            if (block.some((byte) => byte > 0)) {
+                store.put(new Uint8Array(block), b);
+            }
+            else {
+                store.delete(b);
+            }
+        }
+        await new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onabort = () => reject(transaction.error);
+        });
+        this.changed.clear();
+    }
+}
+exports.IndexedDBBackend = IndexedDBBackend;
+},
+"web/shell.js": function (exports, require) {
+"use strict";
+/* shell: run command lines like Unix's.
+
+   They can have quotes, variables, wildcards, pipes, redirections, and ; and && and ||,
+   but nothing else that would make this a programming language. */
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.Shell = exports.SYNTAX = void 0;
+const commands_1 = require("web/commands.js");
+const kernel = __importStar(require("web/kernel.js"));
+const editor_1 = require("web/editor.js");
+const kernel_1 = require("web/kernel.js");
+const process_1 = require("web/process.js");
+/* Spaces, comments, operators, and words, which can have quoted parts.  Other operators
+   that sh has, such as ( and 2>, aren't any of these, so they're syntax errors. */
+const WORD = /(?!\d+[<>])(?:\\[^]|'[^']*'|"(?:\\[^]|[^"\\])*"|[^\s\\'"`;|<>&()])+/.source, TOKEN = new RegExp(`[ \\t]+|#.*|(&&|\\|\\||>>|[;|<>\\n])|(${WORD})`, 'y'), REDIRECTION = /^(<|>>?)$/, SEPARATOR = /^([;|\n]|&&|\|\|)$/, ASSIGNMENT = /^([A-Za-z_]\w*)=([^]*)$/;
+/* The parts of a word: things that are quoted, variables, and other characters.  Between
+   double quotes, there can also be variables, but fewer other things are special. */
+const VARIABLE = /\$([A-Za-z_]\w*|\?|\{(?:[A-Za-z_]\w*|\?)\})/.source, PART_OF_WORD = new RegExp(`\\\\([^])|'([^']*)'|"((?:\\\\[^]|[^"\\\\])*)"|${VARIABLE}|[^]`, 'g'), PART_OF_QUOTED = new RegExp(`\\\\(["\\\\$\`])|${VARIABLE}`, 'g');
+/* What a command's status is if a signal stops it: 128 and the signal's number. */
+const INTERRUPTED = 128 + 2, BROKEN_PIPE = 128 + 13;
+/* How long to run before letting the browser do anything else, in milliseconds.  This is
+   about as long as it shows each frame. */
+const TURN = 20;
+/* Where a command's input comes from, and where its output goes: files, if it says so,
+   or else pipes, or else the terminal. */
+class Streams {
+    terminal;
+    reader;
+    writer;
+    source;
+    target;
+    written = []; // what we haven't sent on yet
+    length = 0; // of that
+    constructor(terminal, reader, writer, source, target) {
+        this.terminal = terminal;
+        this.reader = reader;
+        this.writer = writer;
+        this.source = source;
+        this.target = target;
+    }
+    get isTyped() {
+        return !this.source && !this.reader;
+    }
+    get isShown() {
+        return !this.target && !this.writer;
+    }
+    /* Get the next part of the input, or undefined at the end. */
+    async read() {
+        if (this.source) {
+            const part = kernel.read(this.source, process_1.PART);
+            return part.length ? part : undefined;
+        }
+        if (this.reader)
+            return (await this.reader.read()).value;
+        const line = await this.terminal.readLine('');
+        return line === undefined ? undefined : new TextEncoder().encode(line);
+    }
+    write(data) {
+        if (this.isShown) {
+            this.terminal.write(new TextDecoder().decode(data));
+        }
+        else {
+            this.written.push(data);
+            this.length += data.length;
+        }
+    }
+    /* If there's enough output waiting, send it on, and wait until it's been read. */
+    async flush(enough = 1) {
+        if (this.length < enough)
+            return;
+        const data = Buffer.concat(this.written);
+        this.written = [];
+        this.length = 0;
+        if (this.target)
+            kernel.write(this.target, data);
+        if (!this.target)
+            await this.writer?.write(data);
+    }
+    close() {
+        if (this.source)
+            kernel.close(this.source);
+        if (this.target)
+            kernel.close(this.target);
+    }
+}
+/* Split a line into operators and words.  A word can't look like an operator, because
+   it would have quotes. */
+function tokenize(line) {
+    const tokens = [];
+    for (TOKEN.lastIndex = 0; TOKEN.lastIndex < line.length;) {
+        const at = TOKEN.lastIndex, match = TOKEN.exec(line);
+        if (!match)
+            throw new process_1.Failure(`syntax error at ${line.slice(at)}`);
+        const token = match[1] ?? match[2];
+        if (token)
+            tokens.push(token);
+    }
+    return tokens;
+}
+/* Take a command from the start of a list of tokens. */
+function parseCommand(tokens) {
+    const command = { words: [], isAppending: false };
+    while (tokens.length && !SEPARATOR.test(tokens[0])) {
+        const token = tokens.shift();
+        if (!REDIRECTION.test(token)) {
+            command.words.push(token);
+            continue;
+        }
+        const path = tokens.shift() ?? '';
+        if (!path || SEPARATOR.test(path) || REDIRECTION.test(path)) {
+            throw new process_1.Failure(`syntax error: no filename after ${token}`);
+        }
+        command[token == '<' ? 'source' : 'target'] = path;
+        if (token != '<')
+            command.isAppending = token == '>>';
+    }
+    return command;
+}
+function isEmpty({ words, source, target }) {
+    return !words.length && !source && !target;
+}
+function parse(line) {
+    const tokens = tokenize(line), pipelines = [];
+    for (let operator = ';'; tokens.length; operator = tokens.shift() ?? ';') {
+        const commands = [parseCommand(tokens)];
+        while (tokens[0] == '|') {
+            tokens.shift();
+            commands.push(parseCommand(tokens));
+        }
+        /* A blank line is fine, but not a missing part of something longer. */
+        if (commands.length > 1 && commands.some(isEmpty))
+            throw new process_1.Failure('syntax error near |');
+        pipelines.push({ operator, commands });
+    }
+    return pipelines;
+}
+/* Put backslashes before any characters that are special. */
+function quote(text) {
+    return text.replace(/[\s\\'"`$;|&<>()*?[\]#]/g, '\\$&');
+}
+function unquote(text) {
+    return text.replace(/\\([^])/g, '$1');
+}
+/* Get the names in a directory that match a part of a pathname. */
+function matches(dir, part) {
+    const pattern = (0, process_1.wildcards)(part);
+    if (/^(\\?\.){1,2}$/.test(part)) {
+        const name = unquote(part);
+        return (0, process_1.look)(dir + name, true) ? [name] : [];
+    }
+    try {
+        return kernel.readdir(dir || '.').filter((name) => pattern.test(name) && (/^\\?\./.test(part) || !name.startsWith('.')));
+    }
+    catch (e) {
+        if (e instanceof kernel_1.SystemError)
+            return [];
+        throw e;
+    }
+}
+/* Turn a word with wildcards into the pathnames that match it.  If there aren't any,
+   it's just itself. */
+function glob(word) {
+    let paths = [word.startsWith('/') ? '/' : ''];
+    if (/[*?[]/.test(word.replace(/\\[^]/g, ''))) {
+        for (const part of word.split('/').filter((x) => !!x)) {
+            paths = paths.flatMap((dir) => matches(dir, part).map((name) => `${dir}${name}/`));
+        }
+        /* Each one has a slash after it now, so that only finds directories. */
+        paths = word.endsWith('/') ? paths.filter((path) => !!(0, process_1.look)(path, true)) :
+            paths.map((path) => path.slice(0, -1));
+        if (paths.length)
+            return paths.sort();
+    }
+    return [unquote(word)];
+}
+/* Find out how a line could go on, as Syntax says.  Its last word is the name of a
+   command if it's the first word, or if it's after an operator. */
+function complete(line) {
+    const [word] = /(?:\\[^]|[^\s\\;|&<>])*$/.exec(line), isCommand = /(^|[;|&])\s*$/.test(line.slice(0, line.length - word.length)), [, dir = '', start] = /^([^]*\/)?([^]*)$/.exec(unquote(word)), choices = isCommand && !dir ? [...commands_1.COMMANDS.keys()].filter((name) => name.startsWith(start)) :
+        matches(dir, `${quote(start)}*`).map((name) => (0, process_1.look)(`${dir}${name}/`, true) ? `${name}/` : name);
+    if (!choices.length)
+        return ['', []];
+    const addition = quote(choices.reduce(editor_1.commonStart).slice(start.length)), isFinished = choices.length == 1 && !choices[0].endsWith('/');
+    return [addition + (isFinished ? ' ' : ''), choices.sort()];
+}
+function lastWord(line) {
+    try {
+        return tokenize(line).pop() ?? '';
+    }
+    catch (e) {
+        return ''; // because the line doesn't make sense
+    }
+}
+/* What the line editor needs to know about command lines. */
+exports.SYNTAX = { complete, lastWord };
+function missing() {
+    throw new process_1.Failure('command not found');
+}
+class Shell {
+    terminal;
+    status = 0; // the last command's
+    variables = new Map();
+    isStopped = false; // by Control-C
+    turnEnd = 0; // when to let something else run
+    constructor(terminal) {
+        this.terminal = terminal;
+    }
+    /* Get a line from the terminal. */
+    readLine() {
+        let where = '(removed)';
+        try {
+            where = kernel.getcwd();
+        }
+        catch (e) {
+            if (!(e instanceof kernel_1.SystemError))
+                throw e;
+        }
+        return this.terminal.readLine(`${where} # `, exports.SYNTAX);
+    }
+    /* Run a line.  If any of it makes no sense, this doesn't run the rest. */
+    async run(line) {
+        this.isStopped = false;
+        try {
+            for (const { operator, commands } of parse(line)) {
+                if (operator == '&&' && this.status || operator == '||' && !this.status)
+                    continue;
+                if (!isEmpty(commands[0]))
+                    this.status = await this.runPipeline(commands);
+                if (this.isStopped)
+                    break;
+            }
+        }
+        catch (e) {
+            if (!(e instanceof process_1.Failure))
+                throw e;
+            this.terminal.complain(`${e.message}\n`);
+            this.status = 2;
+        }
+    }
+    /* Stop what's running, the next time that it waits for anything. */
+    interrupt() {
+        this.isStopped = true;
+    }
+    checkStopped() {
+        if (this.isStopped)
+            throw new process_1.Stop(INTERRUPTED);
+    }
+    /* Get the value of a variable, whose name could have braces around it. */
+    value(name) {
+        const bare = name.replace(/[{}]/g, '');
+        return bare == '?' ? String(this.status) : this.variables.get(bare) ?? '';
+    }
+    /* Replace a word's quotes with backslashes, and its variables with their values.  If
+       we're splitting it, a variable that isn't in quotes can make several words, or
+       none. */
+    substitute(word, isSplitting) {
+        const fields = [];
+        let field; // the one that we're adding to
+        for (const [plain, char, single, double, name] of word.matchAll(PART_OF_WORD)) {
+            if (name) {
+                const value = this.value(name).replace(/\\/g, '\\\\'), [first, ...others] = isSplitting ? value.split(/[ \t\n]+/) : [value];
+                if (first)
+                    field = (field ?? '') + first;
+                for (const other of others) {
+                    if (field !== undefined)
+                        fields.push(field);
+                    field = other || undefined;
+                }
+            }
+            else {
+                const quoted = char ?? single ?? double?.replace(PART_OF_QUOTED, (_, x, name) => x ?? this.value(name));
+                field = (field ?? '') + (quoted === undefined ? plain : quote(quoted));
+            }
+        }
+        return field === undefined ? fields : [...fields, field];
+    }
+    expand(word) {
+        return this.substitute(word, true).flatMap(glob);
+    }
+    /* Open a file for a command's input or output. */
+    open(word, how) {
+        const [path, ...others] = this.expand(word);
+        if (path === undefined || others.length)
+            throw new process_1.Failure(`${word}: ambiguous redirect`);
+        try {
+            return kernel.open(path, how);
+        }
+        catch (e) {
+            throw e instanceof kernel_1.SystemError ? new process_1.Failure(`${path}: ${e.message}`) : e;
+        }
+    }
+    /* Run commands at the same time, giving each one's output to the next.  When one
+       finishes, whatever's still writing to it has to stop too. */
+    async runPipeline(commands) {
+        const pipes = commands.slice(1).map(() => new TransformStream()), readers = [undefined, ...pipes.map((pipe) => pipe.readable.getReader())], writers = [...pipes.map((pipe) => pipe.writable.getWriter()), undefined];
+        const statuses = await Promise.all(commands.map(async (command, i) => {
+            const status = await this.redirect(command, readers[i], writers[i]);
+            await readers[i]?.cancel(new process_1.Stop(BROKEN_PIPE));
+            await writers[i]?.close().catch(() => { }); // which fails if that's happened to it
+            return status;
+        }));
+        return statuses[statuses.length - 1];
+    }
+    /* Run a command, or set some variables. */
+    async redirect({ words, source, target, isAppending }, reader, writer) {
+        const start = words.findIndex((word) => !ASSIGNMENT.test(word)), argv = start < 0 ? [] : words.slice(start).flatMap((word) => this.expand(word));
+        let from, to;
+        try {
+            from = source === undefined ? undefined : this.open(source, 'read');
+            to = target === undefined ? undefined : this.open(target, isAppending ? 'append' : 'write');
+            if (to && !isAppending)
+                kernel.truncate(to, 0);
+        }
+        catch (e) {
+            if (from)
+                kernel.close(from);
+            if (!(e instanceof process_1.Failure))
+                throw e;
+            this.terminal.complain(`${e.message}\n`);
+            return 1;
+        }
+        /* If there's a command after them, they'd only be for that, and ours don't look at
+           any variables. */
+        if (start < 0) {
+            for (const word of words) {
+                const [, name, value] = ASSIGNMENT.exec(word);
+                this.variables.set(name, unquote(this.substitute(value, false).join('')));
+            }
+        }
+        const streams = new Streams(this.terminal, reader, writer, from, to);
+        try {
+            return argv.length ? await this.execute(argv, streams) : 0;
+        }
+        finally {
+            streams.close();
+        }
+    }
+    async execute([name, ...args], streams) {
+        const { terminal } = this, { run, failure = 1 } = commands_1.COMMANDS.get(name) ?? { run: missing, failure: 127 };
+        const p = {
+            name,
+            args,
+            status: 0,
+            terminal,
+            isOnTerminal: streams.isShown && terminal.columns > 0,
+            read: async () => {
+                await streams.flush();
+                await p.pause();
+                const part = await streams.read();
+                this.checkStopped();
+                return part;
+            },
+            write: (output) => streams.write(typeof output == 'string' ? new TextEncoder().encode(output) : output),
+            pause: async () => {
+                await streams.flush(process_1.PART);
+                if (Date.now() >= this.turnEnd) {
+                    await terminal.pause();
+                    this.turnEnd = Date.now() + TURN;
+                }
+                this.checkStopped();
+            },
+            complain: (message) => {
+                terminal.complain(`${name}: ${message}\n`);
+                p.status = failure;
+            },
+            ask: async (question) => {
+                if (streams.isTyped) {
+                    const answer = await terminal.readLine(question);
+                    this.checkStopped();
+                    return answer ?? '';
+                }
+                terminal.complain(question);
+                const { value } = await answers.next();
+                return value ? (0, process_1.decode)(value) : '';
+            },
+            run: (argv) => this.execute(argv, streams),
+        };
+        const answers = (0, process_1.splitLines)((0, process_1.readParts)(p, '-'));
+        try {
+            await run(p);
+            await streams.flush();
+        }
+        catch (e) {
+            if (e instanceof process_1.Stop)
+                return e.status;
+            if (!(e instanceof process_1.Failure || e instanceof kernel_1.SystemError))
+                throw e;
+            /* If the command didn't say which file it was about, at least show them all. */
+            const what = e instanceof kernel_1.SystemError ? [name, ...args].join(' ') : name;
+            terminal.complain(`${what}: ${e.message}\n`);
+            return failure;
+        }
+        return p.status;
+    }
+}
+exports.Shell = Shell;
+},
+"web/commands.js": function (exports, require) {
+"use strict";
+/* commands: what you can use in the shell.
+
+   With the options they have, these do what GNU's commands do, except that grep's
+   patterns are JavaScript's. */
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.COMMANDS = void 0;
+const editor_1 = require("web/editor.js");
+const kernel = __importStar(require("web/kernel.js"));
+const process_1 = require("web/process.js");
+const { isDirectory, isOrdinary, isSymlink } = kernel, HALF_A_YEAR = 365.2425 / 2 * 24 * 60 * 60 * 1000;
+function need(operands) {
+    if (!operands.length)
+        throw new process_1.Failure('missing operand');
+}
+function isDirectoryAt(path) {
+    const stat = (0, process_1.look)(path, true);
+    return !!stat && isDirectory(stat);
+}
+/* Work out where each of a command's operands but the last should go: into that, if
+   it's a directory. */
+function destinations(operands) {
+    const target = operands[operands.length - 1], sources = operands.slice(0, -1);
+    if (!sources.length)
+        throw new process_1.Failure('missing file operand');
+    if (isDirectoryAt(target)) {
+        return sources.map((path) => [path, (0, process_1.join)(target, (0, process_1.basename)(path))]);
+    }
+    if (sources.length > 1)
+        throw new process_1.Failure(`target '${target}' is not a directory`);
+    return [[sources[0], target]];
+}
+/* With -i, ask before replacing a file. */
+async function mayReplace(p, options, path) {
+    if (!options.has('i') || !(0, process_1.look)(path))
+        return true;
+    if (/^y/i.test(await p.ask(`${p.name}: overwrite '${path}'? `)))
+        return true;
+    p.status = 1;
+    return false;
+}
+/* Do something with each file that a command has as an operand, or else with its input,
+   which we call -. */
+async function forEach(p, paths, action) {
+    for (const path of paths.length ? paths : ['-']) {
+        await (0, process_1.attempt)(p, path, () => {
+            if (path != '-')
+                kernel.stat(path); // so that it does nothing if there's no file
+            return action(path);
+        });
+    }
+}
+function readLines(p, path) {
+    return (0, process_1.splitLines)((0, process_1.readParts)(p, path));
+}
+/* Generate only the bytes from `start` up to `end`. */
+async function* cut(parts, start, end) {
+    let at = 0;
+    if (start >= end)
+        return;
+    for await (const part of parts) {
+        yield part.subarray(Math.max(0, start - at), Math.max(0, end - at));
+        at += part.length;
+        if (at >= end)
+            return;
+    }
+}
+/* Generate blocks that are all the same size, except that the last can be smaller. */
+async function* splitBlocks(parts, size) {
+    let rest = new Uint8Array(0);
+    for await (const part of parts) {
+        rest = Buffer.concat([rest, part]);
+        for (; rest.length >= size; rest = rest.subarray(size))
+            yield rest.subarray(0, size);
+    }
+    if (rest.length)
+        yield rest;
+}
+async function cat(p) {
+    const [, paths] = (0, process_1.parseOptions)(p, '');
+    await forEach(p, paths, async (path) => {
+        for await (const part of (0, process_1.readParts)(p, path))
+            p.write(part);
+    });
+}
+/* Say y, or something else, until nobody's listening.  It's faster to say it many times
+   at once. */
+async function yes(p) {
+    const line = `${p.args.length ? p.args.join(' ') : 'y'}\n`, lines = line.repeat(Math.ceil(process_1.PART / line.length));
+    for (;;) {
+        p.write(lines);
+        await p.pause();
+    }
+}
+/* Take an option that has a number, such as -n 5 or -n5, out of a command's
+   arguments. */
+function takeNumber(p, option, normally) {
+    const at = p.args.findIndex((arg) => arg.startsWith(option));
+    if (at < 0)
+        return normally;
+    const [arg, next = ''] = p.args.slice(at, at + 2), number = arg.slice(option.length) || next;
+    if (!/^\+?(\d+|0x[\da-f]+)$/i.test(number))
+        throw new process_1.Failure(`${option} needs a number, not '${number}'`);
+    p.args.splice(at, arg == option ? 2 : 1);
+    return number;
+}
+/* For head and tail: show some of the lines of each file. */
+async function excerpt(p, show) {
+    p.args = p.args.map((arg) => arg.replace(/^-(?=\d)/, '-n'));
+    const count = takeNumber(p, '-n', '10'), [, paths] = (0, process_1.parseOptions)(p, '');
+    let separator = '';
+    await forEach(p, paths, (path) => {
+        if (paths.length > 1)
+            p.write(`${separator}==> ${path} <==\n`);
+        separator = '\n';
+        return show(readLines(p, path), count);
+    });
+}
+function head(p) {
+    return excerpt(p, async (lines, count) => {
+        let left = Number(count);
+        if (!left)
+            return;
+        for await (const line of lines) {
+            p.write(line);
+            if (!--left)
+                break;
+        }
+    });
+}
+/* Show the last lines or, with a count such as +3, all of them from there on. */
+function tail(p) {
+    return excerpt(p, async (lines, count) => {
+        const last = [];
+        let n = 0;
+        for await (const line of lines) {
+            n++;
+            if (!count.startsWith('+')) {
+                last.push(line);
+                if (last.length > Number(count))
+                    last.shift();
+            }
+            else if (n >= Number(count)) {
+                p.write(line);
+            }
+        }
+        for (const line of last)
+            p.write(line);
+    });
+}
+async function wc(p) {
+    const [options, paths] = (0, process_1.parseOptions)(p, 'lwc'), isShown = [...'lwc'].map((letter) => !options.size || options.has(letter)), total = [0, 0, 0], rows = [];
+    await forEach(p, paths, async (path) => {
+        const counts = [0, 0, 0]; // of lines, words and bytes
+        rows.push([counts, path]);
+        for await (const line of readLines(p, path)) {
+            const words = (0, process_1.decode)(line).match(/\S+/g) ?? [], hasNewline = line[line.length - 1] == process_1.NEWLINE;
+            for (const [i, n] of [Number(hasNewline), words.length, line.length].entries()) {
+                counts[i] += n;
+                total[i] += n;
+            }
+        }
+    });
+    if (paths.length > 1)
+        rows.push([total, 'total']);
+    const cells = rows.map(([counts, name]) => [...counts.filter((_, i) => isShown[i]).map(String), paths.length ? name : '']);
+    p.write(align(cells).map((row) => `${row.trimEnd()}\n`).join(''));
+}
+function cd({ args }) {
+    if (args.length > 1)
+        throw new process_1.Failure('too many arguments');
+    kernel.chdir(args[0] ?? '/');
+}
+function pwd(p) {
+    p.write(`${kernel.getcwd()}\n`);
+}
+function echo(p) {
+    const isWhole = p.args[0] != '-n';
+    p.write(p.args.slice(isWhole ? 0 : 1).join(' ') + (isWhole ? '\n' : ''));
+}
+async function touch(p) {
+    const [, paths] = (0, process_1.parseOptions)(p, '');
+    need(paths);
+    for (const path of paths) {
+        await (0, process_1.attempt)(p, `cannot touch '${path}'`, () => {
+            if (!(0, process_1.look)(path, true))
+                kernel.close(kernel.open(path, 'append'));
+            kernel.utimes(path, Date.now());
+        });
+    }
+}
+async function mkdir(p) {
+    const [options, paths] = (0, process_1.parseOptions)(p, 'p');
+    need(paths);
+    /* With -p, make every directory in the pathname that isn't there. */
+    for (const path of paths) {
+        await (0, process_1.attempt)(p, `cannot create directory '${path}'`, () => {
+            const parents = path.split(/(?<=[^/])\/+/).filter((name) => !!name);
+            if (!options.has('p'))
+                return kernel.mkdir(path);
+            for (const i of parents.keys()) {
+                const parent = parents.slice(0, i + 1).join('/');
+                if (!isDirectoryAt(parent))
+                    kernel.mkdir(parent);
+            }
+        });
+    }
+}
+async function rmdir(p) {
+    const [, paths] = (0, process_1.parseOptions)(p, '');
+    need(paths);
+    for (const path of paths) {
+        await (0, process_1.attempt)(p, `failed to remove '${path}'`, () => kernel.rmdir(path));
+    }
+}
+async function rm(p) {
+    const [options, paths] = (0, process_1.parseOptions)(p, 'rRf'), isRecursive = options.has('r') || options.has('R');
+    if (!options.has('f'))
+        need(paths);
+    function remove(path) {
+        return (0, process_1.attempt)(p, `cannot remove '${path}'`, async () => {
+            if (options.has('f') && !(0, process_1.look)(path))
+                return;
+            if (!isRecursive || !isDirectory(kernel.stat(path, false)))
+                return kernel.unlink(path);
+            if (/(^|\/)\.\.?\/*$/.test(path))
+                throw new process_1.Failure("we never remove '.' or '..'");
+            let isEmpty = true;
+            for (const name of kernel.readdir(path))
+                isEmpty = await remove((0, process_1.join)(path, name)) && isEmpty;
+            if (isEmpty)
+                kernel.rmdir(path);
+        });
+    }
+    for (const path of paths)
+        await remove(path);
+}
+async function mv(p) {
+    const [options, operands] = (0, process_1.parseOptions)(p, 'i');
+    for (const [from, to] of destinations(operands)) {
+        await (0, process_1.attempt)(p, `cannot move '${from}' to '${to}'`, async () => {
+            const { ino } = kernel.stat(from, false), target = (0, process_1.look)(to), isLinkToTarget = !!target && target.ino != ino && (0, process_1.look)(from, true)?.ino == target.ino;
+            if (isLinkToTarget || target?.ino == ino && kernel.isSamePlace(from, to)) {
+                throw new process_1.Failure('they are the same file');
+            }
+            if (!await mayReplace(p, options, to))
+                return;
+            /* If they're two links to the same file, renaming does nothing. */
+            kernel.rename(from, to);
+            if ((0, process_1.look)(from)?.ino == ino && (0, process_1.look)(to)?.ino == ino)
+                kernel.unlink(from);
+        });
+    }
+}
+/* Write a file, or replace what's in it. */
+async function save(path, parts, mode) {
+    const file = kernel.open(path, 'write', mode);
+    try {
+        kernel.truncate(file, 0);
+        for await (const part of parts)
+            kernel.write(file, part);
+    }
+    finally {
+        kernel.close(file);
+    }
+}
+async function upload(p) {
+    for (const [name, data] of await p.terminal.upload(p.args)) {
+        await (0, process_1.attempt)(p, name, () => save(name, [data]));
+    }
+}
+async function cp(p) {
+    const [options, operands] = (0, process_1.parseOptions)(p, 'irR'), isRecursive = options.has('r') || options.has('R');
+    function copy(from, to) {
+        return (0, process_1.attempt)(p, `cannot copy '${from}' to '${to}'`, async () => {
+            const source = kernel.stat(from, !isRecursive);
+            if (isDirectory(source) && !isRecursive)
+                throw new process_1.Failure('it is a directory, and there is no -r');
+            if ([(0, process_1.look)(to), (0, process_1.look)(to, true)].some((stat) => stat?.ino == source.ino)) {
+                throw new process_1.Failure('they are the same file');
+            }
+            if (isDirectory(source)) {
+                if (kernel.isWithin(to, from))
+                    throw new process_1.Failure("it can't go inside itself");
+                if (!isDirectoryAt(to))
+                    kernel.mkdir(to, source.mode & 0o1777);
+                for (const name of kernel.readdir(from))
+                    await copy((0, process_1.join)(from, name), (0, process_1.join)(to, name));
+                return;
+            }
+            if (!await mayReplace(p, options, to))
+                return;
+            if (!isRecursive || isOrdinary(source))
+                return save(to, (0, process_1.readFile)(p, from), source.mode & 0o777);
+            if ((0, process_1.look)(to))
+                kernel.unlink(to);
+            if (isSymlink(source))
+                return kernel.symlink(kernel.readlink(from), to);
+            kernel.mknod(to, source.mode, source.rdev);
+        });
+    }
+    for (const [from, to] of destinations(operands))
+        await copy(from, to);
+}
+async function ln(p) {
+    const [options, operands] = (0, process_1.parseOptions)(p, 'fs'), make = options.has('s') ? kernel.symlink : kernel.link, pairs = operands.length == 1 ? destinations([...operands, '.']) : destinations(operands);
+    for (const [from, to] of pairs) {
+        await (0, process_1.attempt)(p, `cannot link '${to}' to '${from}'`, () => {
+            if (!options.has('s') && isDirectory(kernel.stat(from, false)))
+                throw new process_1.Failure('it is a directory');
+            if (options.has('f') && (0, process_1.look)(to)) {
+                if ((0, process_1.look)(from) && kernel.isSamePlace(from, to))
+                    throw new process_1.Failure('they are the same file');
+                kernel.unlink(to);
+            }
+            make(from, to);
+        });
+    }
+}
+/* The permissions that chmod can change for each kind of user. */
+const USERS = { u: 0o4700, g: 0o2070, o: 0o1007, a: 0o7777 }, PERMISSIONS = { r: 0o444, w: 0o222, x: 0o111, s: 0o6000, t: 0o1000 }, SET_ID = 0o6000;
+/* Work out a file's new permissions from what chmod was told, such as 755 or
+   u+x,go-w.  A directory only loses its set-user-ID and set-group-ID bits if you
+   mention them. */
+function newMode(change, stat) {
+    const isDir = isDirectory(stat);
+    let mode = stat.mode & 0o7777;
+    /* Find which permissions some letters stand for, whoever they're for. */
+    function permissions(letters) {
+        const copied = 'ogu'.indexOf(letters);
+        if (letters && copied >= 0)
+            return (mode >> 3 * copied & 7) * 0o111;
+        return [...letters].reduce((bits, letter) => bits | (letter == 'X' ? isDir || mode & 0o111 ? 0o111 : 0 : PERMISSIONS[letter]), 0);
+    }
+    if (/^[0-7]{1,5}$/.test(change)) {
+        return parseInt(change, 8) & 0o7777 | (isDir && change.length < 5 ? mode & SET_ID : 0);
+    }
+    for (const clause of change.split(',')) {
+        const [, who, actions] = /^([ugoa]*)((?:[-+=](?:[ugo]|[rwxXst]*))+)$/.exec(clause) ?? [];
+        if (!actions)
+            throw new process_1.Failure(`invalid mode: '${change}'`);
+        /* If it doesn't say who, that's everyone, but the umask applies. */
+        const affected = [...who || 'a'].reduce((bits, x) => bits | USERS[x], 0), allowed = who ? affected : affected & ~kernel.UMASK;
+        for (const [, operator, letters] of actions.matchAll(/([-+=])([ugo]|[rwxXst]*)/g)) {
+            const bits = permissions(letters) & allowed, kept = isDir ? SET_ID & ~bits : 0;
+            if (operator == '+')
+                mode |= bits;
+            if (operator == '-')
+                mode &= ~bits;
+            if (operator == '=')
+                mode = mode & (~affected | kept) | bits;
+        }
+    }
+    return mode;
+}
+/* For chmod and chown: do something to each file and, with -R, everything in it.  The
+   first operand says what to do.  It can look like an option, such as -w. */
+async function changeEach(p, isFollowing, change) {
+    const [how, ...paths] = p.args.filter((arg) => arg != '-R'), isRecursive = p.args.includes('-R');
+    need(paths);
+    for (const path of paths) {
+        await (0, process_1.attempt)(p, `cannot change '${path}'`, () => {
+            for (const file of isRecursive ? (0, process_1.tree)(path, isFollowing) : [path])
+                change(file, how, file == path);
+        });
+    }
+}
+/* With -R, this leaves alone any symlinks that it finds, but chown changes them. */
+function chmod(p) {
+    return changeEach(p, true, (path, how, isOperand) => {
+        const stat = kernel.stat(path, isOperand);
+        if (!isSymlink(stat))
+            kernel.chmod(path, newMode(how, stat));
+    });
+}
+function chown(p) {
+    return changeEach(p, false, (path, how) => {
+        const match = /^(root|\d+)?(?::(root|\d+)?)?$/.exec(how), [uid, gid] = (match ?? []).slice(1).map((id) => id === undefined ? undefined : id == 'root' ? 0 : Number(id));
+        if (!how || !match)
+            throw new process_1.Failure(`invalid owner: '${how}'`);
+        kernel.chown(path, !p.args.includes('-R'), uid, gid);
+    });
+}
+/* Show a file's type and permissions as ls does. */
+function describe(mode) {
+    const type = '?pc?d?b?-?l?s???'[mode >> 12], letters = [...'rwxrwxrwx'].map((letter, i) => mode >> 8 - i & 1 ? letter : '-');
+    for (const [bit, at, both, alone] of [[0o4000, 2, 's', 'S'], [0o2000, 5, 's', 'S'], [0o1000, 8, 't', 'T']]) {
+        if (mode & bit)
+            letters[at] = letters[at] == 'x' ? both : alone;
+    }
+    return type + letters.join('');
+}
+/* Show a time as ls does, with the year instead of the time of day if it's not
+   recent. */
+function describeTime(time) {
+    const date = new Date(time), age = Date.now() - time, month = date.toLocaleString('en-US', { month: 'short' }), clock = [date.getHours(), date.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':'), rest = age >= 0 && age < HALF_A_YEAR ? clock : String(date.getFullYear()).padStart(5);
+    return `${month} ${String(date.getDate()).padStart(2)} ${rest}`;
+}
+/* Line up columns, except for the last.  Numbers go on the right, but words on the
+   left. */
+function align(rows) {
+    const widths = rows[0]?.map((_, i) => Math.max(...rows.map((row) => row[i].length)));
+    return rows.map((row) => row.map((cell, i) => {
+        if (i == row.length - 1)
+            return cell;
+        return /^\d/.test(cell) ? cell.padStart(widths[i]) : cell.padEnd(widths[i]);
+    }).join(' '));
+}
+/* Show who a file belongs to.  There's nobody but root who has a name. */
+function describeOwner(id) {
+    return id ? String(id) : 'root';
+}
+/* Show a file's size or, for a device, its numbers. */
+function describeSize({ mode, rdev, size }, isHuman = false) {
+    if (/^[bc]/.test(describe(mode)))
+        return `${rdev >> 8 & 0xfff}, ${rdev & 0xff | rdev >> 12 & 0xfff00}`;
+    return isHuman ? (0, process_1.humanSize)(size) : String(size);
+}
+/* Put a name in the color that GNU's ls uses for directories, symlinks or programs. */
+function paint(name, { mode }) {
+    const type = describe(mode), code = /^d/.test(type) ? '01;34' : /^l/.test(type) ? '01;36' : /^-.*[xst]/.test(type) ? '01;32' : '';
+    return code && `\x1b[${code}m${name}\x1b[0m` || name;
+}
+async function ls(p) {
+    const [options, operands] = (0, process_1.parseOptions)(p, '1acdFhilrSt'), has = (letter) => options.has(letter), isListed = has('l') || has('d') || has('F'), // so don't follow symlinks to directories
+    tint = p.isOnTerminal ? paint : (name) => name, operandItems = [];
+    /* Get what -t or -S sorts by.  -c is about ctime, and also sorts by it, unless -l has
+       somewhere to show it. */
+    function sortKey([, { size, ctime, mtime }]) {
+        if (has('S'))
+            return size;
+        return has('t') || has('c') && !has('l') ? has('c') ? ctime : mtime : 0;
+    }
+    function mark({ mode }) {
+        const type = describe(mode)[0];
+        if (!has('F'))
+            return '';
+        return type == '-' ? mode & 0o111 ? '*' : '' : { d: '/', l: '@', p: '|', s: '=' }[type] ?? '';
+    }
+    /* Describe a file for -l.  If it's a symlink, say where that leads. */
+    function describeItem([name, stat, path]) {
+        const { mode, nlink, uid, gid, ctime, mtime, ino } = stat, link = isSymlink(stat) ? kernel.readlink(path) : '', target = link ? (0, process_1.look)(path, true) : undefined, label = tint(name, stat) + (link ? ` -> ${link}${target ? mark(target) : ''}` : mark(stat));
+        return [...has('i') ? [String(ino)] : [], describe(mode), String(nlink), describeOwner(uid), describeOwner(gid),
+            describeSize(stat, has('h')), describeTime(has('c') ? ctime : mtime), label];
+    }
+    function arrange(items) {
+        items.sort((x, y) => sortKey(y) - sortKey(x) || (x[0] < y[0] ? -1 : Number(x[0] > y[0])));
+        return has('r') ? items.reverse() : items;
+    }
+    /* GNU's ls leaves enough room for the operands that are directories too. */
+    function show(items, others = []) {
+        const names = items.map(([name, stat]) => (has('i') ? `${stat.ino} ` : '') + tint(name, stat) + mark(stat)), rows = has('l') ? align([...items, ...others].map(describeItem)).slice(0, items.length) :
+            p.isOnTerminal && !has('1') ? (0, editor_1.inColumns)(names, p.terminal.columns) : names;
+        p.write(rows.map((row) => `${row}\n`).join(''));
+    }
+    for (const path of operands.length ? operands : ['.']) {
+        await (0, process_1.attempt)(p, `cannot access '${path}'`, () => {
+            operandItems.push([path, !isListed && (0, process_1.look)(path, true) || kernel.stat(path, false), path]);
+        });
+    }
+    const isExpanded = ([, stat]) => isDirectory(stat) && !has('d'), files = arrange(operandItems).filter((item) => !isExpanded(item)), directories = operandItems.filter(isExpanded);
+    if (files.length)
+        show(files, directories);
+    for (const [i, [dir]] of directories.entries()) {
+        const names = [...has('a') ? ['.', '..'] : [], ...kernel.readdir(dir)].filter((name) => has('a') || !name.startsWith('.'));
+        const items = names.map((name) => {
+            const path = (0, process_1.join)(dir, name);
+            return [name, kernel.stat(path, false), path];
+        });
+        const total = items.reduce((sum, [, { blocks }]) => sum + blocks, 0);
+        if (operands.length > 1)
+            p.write(`${files.length || i ? '\n' : ''}${dir}:\n`);
+        if (has('l'))
+            p.write(`total ${has('h') ? (0, process_1.humanSize)(512 * total) : Math.ceil(total / 2)}\n`);
+        show(arrange(items));
+    }
+}
+function df(p) {
+    const [options] = (0, process_1.parseOptions)(p, 'h'), isHuman = options.has('h'), [total, free] = kernel.statfs(), used = total - free, sizes = [total, used, free].map((n) => isHuman ? (0, process_1.humanSize)(512 * n) : String(Math.ceil(n / 2))), percentage = `${Math.ceil(100 * used / total)}%`;
+    function show(cells, mountpoint) {
+        p.write(`${cells.map((cell) => cell.padStart(10)).join(' ')} ${mountpoint}\n`);
+    }
+    show(['Filesystem', isHuman ? 'Size' : '1K-blocks', 'Used', 'Available', 'Use%'], 'Mounted on');
+    show(['minposixfs', ...sizes, percentage], '/');
+}
+async function du(p) {
+    const [options, paths] = (0, process_1.parseOptions)(p, 'hs'), counted = new Set(); // inode numbers, because a file could have many links
+    function measure(path, isOperand) {
+        const stat = kernel.stat(path, false);
+        if (counted.has(stat.ino))
+            return 0;
+        counted.add(stat.ino);
+        let { blocks } = stat;
+        if (isDirectory(stat)) {
+            for (const name of kernel.readdir(path))
+                blocks += measure((0, process_1.join)(path, name), false);
+        }
+        if (isOperand || isDirectory(stat) && !options.has('s')) {
+            p.write(`${options.has('h') ? (0, process_1.humanSize)(512 * blocks) : Math.ceil(blocks / 2)}\t${path}\n`);
+        }
+        return blocks;
+    }
+    for (const path of paths.length ? paths : ['.']) {
+        await (0, process_1.attempt)(p, `cannot access '${path}'`, () => { measure(path, true); });
+    }
+}
+async function find(p) {
+    const start = p.args.findIndex((arg) => /^[-(!]/.test(arg)), paths = start < 0 ? p.args : p.args.slice(0, start), rest = start < 0 ? [] : p.args.slice(start);
+    let maxDepth = Infinity, isActing = false, // whether it does anything but test
+    isDepthFirst = false;
+    function argument() {
+        const arg = rest.shift();
+        if (arg === undefined)
+            throw new process_1.Failure('missing argument');
+        return arg;
+    }
+    /* Compare a number with one like 5, or +5 for more than that, or -5 for less. */
+    function compare(size, of) {
+        const [, sign, digits] = /^([-+]?)(\d+)$/.exec(size) ?? [];
+        if (!digits)
+            throw new process_1.Failure(`invalid number: '${size}'`);
+        return (_, stat) => {
+            const difference = of(stat) - Number(digits);
+            return sign == '+' ? difference > 0 : sign == '-' ? difference < 0 : !difference;
+        };
+    }
+    function parsePrimary() {
+        const name = argument();
+        if (/^-(print|ls|delete|exec)$/.test(name))
+            isActing = true;
+        switch (name) {
+            case '(': {
+                const test = parseAlternatives();
+                if (rest.shift() != ')')
+                    throw new process_1.Failure("missing ')'");
+                return test;
+            }
+            case '!': {
+                const test = parsePrimary();
+                return async (path, stat) => !await test(path, stat);
+            }
+            case '-name': {
+                const pattern = (0, process_1.wildcards)(argument());
+                return (path) => pattern.test((0, process_1.basename)(path));
+            }
+            case '-type': {
+                const type = argument();
+                return (_, { mode }) => describe(mode)[0].replace('-', 'f') == type;
+            }
+            case '-size': {
+                const [, size, unit] = /^([^a-zA-Z]*)([a-zA-Z]?)$/.exec(argument()) ?? [], bytes = { '': 512, b: 512, c: 1, k: 1024, M: 1 << 20 }[unit];
+                if (!bytes)
+                    throw new process_1.Failure(`invalid unit: '${unit}'`);
+                return compare(size, (stat) => Math.ceil(stat.size / bytes));
+            }
+            case '-links':
+                return compare(argument(), (stat) => stat.nlink);
+            case '-inum':
+                return compare(argument(), (stat) => stat.ino);
+            case '-newer': {
+                const { mtime } = kernel.stat(argument());
+                return (_, stat) => stat.mtime > mtime;
+            }
+            case '-empty':
+                return (path, stat) => isDirectory(stat) ? !kernel.readdir(path).length : describe(stat.mode)[0] == '-' && !stat.size;
+            case '-maxdepth':
+                maxDepth = Number(argument());
+                return () => true;
+            case '-print':
+                return print;
+            case '-ls':
+                return (path, stat) => {
+                    const { ino, blocks, mode, nlink, uid, gid, mtime } = stat, cells = [String(ino).padStart(9), String(Math.ceil(blocks / 2)).padStart(6), describe(mode),
+                        String(nlink).padStart(3), describeOwner(uid).padEnd(8), describeOwner(gid).padEnd(8),
+                        describeSize(stat).padStart(8), describeTime(mtime), path];
+                    if (isSymlink(stat))
+                        cells.push('->', kernel.readlink(path));
+                    return print(cells.join(' '));
+                };
+            case '-delete':
+                isDepthFirst = true;
+                return (path, stat) => (0, process_1.attempt)(p, `cannot delete '${path}'`, () => {
+                    if (path == '.')
+                        return;
+                    return isDirectory(stat) ? kernel.rmdir(path) : kernel.unlink(path);
+                });
+            case '-exec': {
+                const end = rest.indexOf(';'), argv = rest.splice(0, end + 1).slice(0, -1);
+                if (!argv.length)
+                    throw new process_1.Failure("-exec needs a command, and ';' after it");
+                return async (path) => !await p.run(argv.map((arg) => arg.split('{}').join(path)));
+            }
+            default:
+                throw new process_1.Failure(`unknown predicate '${name}'`);
+        }
+    }
+    function print(path) {
+        p.write(`${path}\n`);
+        return true;
+    }
+    function both(x, y) {
+        return async (path, stat) => await x(path, stat) && await y(path, stat);
+    }
+    function parseSequence() {
+        let test = parsePrimary();
+        while (rest.length && rest[0] != ')' && rest[0] != '-o') {
+            if (rest[0] == '-a')
+                rest.shift();
+            test = both(test, parsePrimary());
+        }
+        return test;
+    }
+    function parseAlternatives() {
+        const test = parseSequence();
+        if (rest[0] != '-o')
+            return test;
+        rest.shift();
+        const other = parseAlternatives();
+        return async (path, stat) => await test(path, stat) || await other(path, stat);
+    }
+    let test = rest.length ? parseAlternatives() : () => true;
+    if (rest.length)
+        throw new process_1.Failure(`unexpected '${rest[0]}'`);
+    if (!isActing)
+        test = both(test, print);
+    async function visit(path, depth) {
+        await (0, process_1.attempt)(p, `'${path}'`, async () => {
+            const stat = kernel.stat(path, false);
+            if (!isDepthFirst)
+                await test(path, stat);
+            if (isDirectory(stat) && depth < maxDepth) {
+                for (const name of kernel.readdir(path))
+                    await visit((0, process_1.join)(path, name), depth + 1);
+            }
+            if (isDepthFirst)
+                await test(path, stat);
+        });
+    }
+    for (const path of paths.length ? paths : ['.'])
+        await visit(path, 0);
+}
+async function sort(p) {
+    const [options, paths] = (0, process_1.parseOptions)(p, 'nru'), all = [];
+    await forEach(p, paths, async (path) => {
+        for await (const line of readLines(p, path))
+            all.push((0, process_1.decode)(line));
+    });
+    if (p.status)
+        return;
+    function numberIn(line) {
+        return Number(/^\s*(-?\d*\.?\d*)/.exec(line)[1]) || 0;
+    }
+    /* If two lines have the same number, -n compares the rest, unless -u only wants one
+       of them. */
+    function compare(x, y) {
+        const difference = options.has('n') ? numberIn(x) - numberIn(y) : 0;
+        if (difference || options.has('n') && options.has('u'))
+            return difference;
+        return x < y ? -1 : Number(x > y);
+    }
+    all.sort((x, y) => options.has('r') ? compare(y, x) : compare(x, y));
+    const kept = all.filter((line, i) => !options.has('u') || i == 0 || compare(all[i - 1], line) != 0);
+    p.write(kept.map((line) => `${line}\n`).join(''));
+}
+async function uniq(p) {
+    const [options, paths] = (0, process_1.parseOptions)(p, 'c');
+    let last = '', count = 0; // how many times we've seen it
+    if (paths.length > 1)
+        throw new process_1.Failure('too many operands');
+    function finish() {
+        if (count)
+            p.write(options.has('c') ? `${String(count).padStart(7)} ${last}\n` : `${last}\n`);
+        count = 0;
+    }
+    await forEach(p, paths, async (path) => {
+        for await (const data of readLines(p, path)) {
+            const line = (0, process_1.decode)(data);
+            if (line != last)
+                finish();
+            last = line;
+            count++;
+        }
+    });
+    finish();
+}
+async function grep(p) {
+    const [options, [pattern, ...operands]] = (0, process_1.parseOptions)(p, 'cilnrv'), isRecursive = options.has('r'), paths = [];
+    let regexp, isFound = false;
+    if (pattern === undefined)
+        throw new process_1.Failure('missing pattern');
+    try {
+        regexp = new RegExp(pattern, options.has('i') ? 'i' : '');
+    }
+    catch (e) {
+        throw new process_1.Failure(e.message);
+    }
+    async function search(path) {
+        const prefix = operands.length > 1 || isRecursive && path != operands[0] ? `${path}:` : '';
+        let n = 0, found = 0;
+        for await (const data of readLines(p, path)) {
+            const line = (0, process_1.decode)(data);
+            n++;
+            if (regexp.test(line) == options.has('v'))
+                continue;
+            found++;
+            if (options.has('l'))
+                break;
+            if (!options.has('c'))
+                p.write(`${prefix}${options.has('n') ? `${n}:` : ''}${line}\n`);
+        }
+        isFound ||= found > 0;
+        if (options.has('l')) {
+            if (found)
+                p.write(`${path}\n`);
+        }
+        else if (options.has('c')) {
+            p.write(`${prefix}${found}\n`);
+        }
+    }
+    /* With -r, search every ordinary file. */
+    for (const path of isRecursive && !operands.length ? ['.'] : operands) {
+        await (0, process_1.attempt)(p, path, () => {
+            paths.push(...isRecursive ? [...(0, process_1.tree)(path, true)].filter((file) => isOrdinary(kernel.stat(file, file == path))) : [path]);
+        });
+    }
+    if (paths.length || !isRecursive && !operands.length)
+        await forEach(p, paths, search);
+    p.status ||= Number(!isFound);
+}
+const UNITS = { '': 1, b: 512, k: 1 << 10, K: 1 << 10, M: 1 << 20, G: 1 << 30 };
+/* Copy a file in blocks, starting anywhere in either file. */
+async function dd(p) {
+    const operands = new Map();
+    for (const arg of p.args) {
+        const [, name, value] = /^(if|of|bs|count|skip|seek|conv)=([^]+)$/.exec(arg) ?? [];
+        if (!name || name == 'conv' && value != 'notrunc')
+            throw new process_1.Failure(`unrecognized operand '${arg}'`);
+        operands.set(name, value);
+    }
+    function numberOf(name, normally) {
+        const text = operands.get(name);
+        if (text === undefined)
+            return normally;
+        const [, digits, unit] = /^(\d+)([bkKMG]?)$/.exec(text) ?? [];
+        if (!digits || name == 'bs' && !Number(digits))
+            throw new process_1.Failure(`invalid number: '${text}'`);
+        return Number(digits) * UNITS[unit];
+    }
+    const size = numberOf('bs', 512), start = numberOf('skip', 0) * size, end = start + numberOf('count', Infinity) * size, source = operands.get('if') ?? '-', target = operands.get('of');
+    if (source != '-')
+        kernel.stat(source); // before we destroy anything
+    const file = target === undefined ? undefined : kernel.open(target, 'write'), taken = [0, 0], // how many whole blocks, and then how many that weren't
+    given = [0, 0];
+    try {
+        if (file)
+            file.at = numberOf('seek', 0) * size;
+        if (file && !operands.has('conv'))
+            kernel.truncate(file, file.at);
+        for await (const block of splitBlocks(cut((0, process_1.readParts)(p, source), start, end), size)) {
+            const isPartial = Number(block.length < size);
+            taken[isPartial]++;
+            if (file) {
+                kernel.write(file, block);
+            }
+            else {
+                p.write(block);
+            }
+            given[isPartial]++;
+        }
+    }
+    finally {
+        if (file)
+            kernel.close(file);
+        p.terminal.complain(`${taken.join('+')} records in\n${given.join('+')} records out\n`);
+    }
+}
+/* Show what's in a file in hexadecimal or, with -r, turn that back into what it was. */
+async function xxd(p) {
+    const start = Number(takeNumber(p, '-s', '0')), length = Number(takeNumber(p, '-l', 'Infinity')), [options, [path = '-', ...others]] = (0, process_1.parseOptions)(p, 'r');
+    let at = start;
+    if (others.length)
+        throw new process_1.Failure('too many arguments');
+    if (options.has('r')) {
+        for await (const line of readLines(p, path)) {
+            const [, digits = ''] = /^[\da-f]+: ((?:[\da-f]{2} ?)+)/i.exec((0, process_1.decode)(line)) ?? [];
+            p.write(Uint8Array.from(digits.match(/\S\S/g) ?? [], (byte) => parseInt(byte, 16)));
+        }
+        return;
+    }
+    for await (const row of splitBlocks(cut((0, process_1.readParts)(p, path), start, start + length), 16)) {
+        const digits = Array.from(row, (byte) => byte.toString(16).padStart(2, '0')).join(''), text = Array.from(row, (byte) => String.fromCharCode(byte)).join('').replace(/[^ -~]/g, '.');
+        p.write(`${at.toString(16).padStart(8, '0')}: ${digits.replace(/.{4}/g, '$& ').padEnd(40)} ${text}\n`);
+        at += row.length;
+    }
+}
+function help(p) {
+    for (const [name, { usage }] of exports.COMMANDS)
+        p.write(`${name} ${usage}\n`);
+}
+exports.COMMANDS = new Map(Object.entries({
+    cat: { usage: '[file ...]', run: cat },
+    cd: { usage: '[directory]', run: cd },
+    chmod: { usage: '[-R] mode file ...', run: chmod },
+    chown: { usage: '[-R] owner[:group] file ...', run: chown },
+    cp: { usage: '[-ir] file ... target', run: cp },
+    dd: {
+        usage: '[if=file] [of=file] [bs=n[bkMG]] [count=n] [skip=n] [seek=n] [conv=notrunc]',
+        run: dd,
+    },
+    df: { usage: '[-h]', run: df },
+    du: { usage: '[-hs] [file ...]', run: du },
+    echo: { usage: '[-n] [word ...]', run: echo },
+    find: {
+        usage: `[file ...] [-name pattern] [-type t] [-size n[ckM]] [-links n] [-inum n]
+    [-newer file] [-empty] [-maxdepth n] [-print] [-ls] [-delete] [-exec command ;]
+    [! test] [test -o test] [( test )]`,
+        run: find,
+    },
+    grep: { usage: '[-cilnrv] pattern [file ...]', run: grep, failure: 2 },
+    head: { usage: '[-n n] [file ...]', run: head },
+    help: { usage: '', run: help },
+    ln: { usage: '[-fs] target ... [link]', run: ln },
+    ls: { usage: '[-1acdFhilrSt] [file ...]', run: ls, failure: 2 },
+    mkdir: { usage: '[-p] directory ...', run: mkdir },
+    mv: { usage: '[-i] file ... target', run: mv },
+    pwd: { usage: '', run: pwd },
+    rm: { usage: '[-fr] file ...', run: rm },
+    rmdir: { usage: 'directory ...', run: rmdir },
+    sort: { usage: '[-nru] [file ...]', run: sort, failure: 2 },
+    tail: { usage: '[-n [+]n] [file ...]', run: tail },
+    touch: { usage: 'file ...', run: touch },
+    uniq: { usage: '[-c] [file]', run: uniq },
+    upload: { usage: 'file ..., or just upload in a web page', run: upload },
+    wc: { usage: '[-clw] [file ...]', run: wc },
+    xxd: { usage: '[-s start] [-l length] [file], or xxd -r [file]', run: xxd },
+    yes: { usage: '[word ...]', run: yes },
+}));
+}
+};
+
+const loaded = {};
+
+function load(path) {
+  if (!loaded[path]) modules[path](loaded[path] = {}, load);
+  return loaded[path];
+}
+
+load("web/page.js");
+</script>
+</html>

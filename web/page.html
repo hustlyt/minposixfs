@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, interactive-widget=resizes-content">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src STYLE_HASH; script-src SCRIPT_HASH">
+<title>minposixfs</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 1em; font-family: serif; }
+  button { padding: 0.5em 0.8em; font: inherit; }
+  pre, label, input, code {
+    font-family: "Courier 10 Pitch", "Nimbus Mono PS", FreeMono, "Courier New", "serif-monospace", monospace;
+    font-size: 1rem;
+  }
+  pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  label { white-space: pre; }
+  #line { display: flex; }
+  #input { flex: 1; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: inherit; }
+  #ruler { position: absolute; visibility: hidden; white-space: pre; }
+
+  /* What ls uses for directories, symlinks and programs.  They're as different in how
+     light they are as they can be while still being easy to read. */
+  [data-color="01;34"] { color: light-dark(#00209f, #6a86ff); font-weight: bold; }
+  [data-color="01;36"] { color: light-dark(#00808c, #7fe8f0); font-weight: bold; }
+  [data-color="01;32"] { color: light-dark(#006010, #58c866); font-weight: bold; }
+
+  /* Touch screens don't have these keys. */
+  #keys { display: none; }
+  @media (pointer: coarse) {
+    #keys { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: 0.3em; padding: 0.3em 0; background: Canvas; }
+  }
+</style>
+<p>
+  This is a small Unix shell.  Its files are in minposixfs, a filesystem in TypeScript,
+  on a 16-mebibyte disk in this browser’s IndexedDB.  Type <code>help</code> to see
+  what commands there are.  The keys are like readline’s, but browsers only let us have
+  ^W and ^N in full screen (F11).
+</p>
+<pre id="output" role="log"></pre>
+<div id="line">
+  <label id="prompt" for="input"></label>
+  <input id="input" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+</div>
+<pre id="below"></pre>
+<div id="keys">
+  <button value="Tab">Tab</button>
+  <button value="C-c">^C</button>
+  <button value="C-d">^D</button>
+  <button value="C-r">^R</button>
+  <button value="C-w">^W</button>
+  <button value="C-p">↑</button>
+  <button value="C-n">↓</button>
+</div>
+<input id="picker" type="file" multiple hidden>
+<pre id="ruler" aria-hidden="true">0000000000</pre>
+<script>SCRIPT</script>
+</html>
